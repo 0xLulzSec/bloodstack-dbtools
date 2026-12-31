@@ -2,9 +2,7 @@
 Package {
     name: "bloodstack_dbtools"
     version: "0.1.0"
-    toolchain: "0.0.28"
-    entry: "bloodstack_dbtools.main"
-    caps: [.Clock, .Env, .Fs, .Stdio]
-    test_caps: [.Env]
+    caps: []
+    test_caps: [.Env, .Fs]
     deps: []
 }
