@@ -10,20 +10,44 @@ namespace bloodstack_dbtools
 //     <root>/<name>/db.sqlite-shm    copy of the SHM sidecar, when present
 //     <root>/<name>/manifest.txt     kind, parent, source, sizes, SHA-256
 //
-// Copy-on-write here is file copy: branching copies the snapshot's files
-// into a new directory, after which the branch and its parent evolve
-// independently. Nothing is shared, so deleting or corrupting one never
-// touches the other. The copy itself goes through std.sys.Fs.copy_file
-// (which may use a reflink / copy_file_range fast path where the host
-// offers one); checksums are computed by streaming the file through
-// SHA-256 in chunks, never by loading it whole.
+// Atomicity protocol (restore/snapshot):
+//   * Capture copies into an exclusively-created staging directory
+//     inside the root, hashes source files before and after the copy
+//     and the copies themselves, and only then renames the staging
+//     directory onto <root>/<name>. A source that changes during the
+//     copy, a hot -journal, a malformed database/WAL header, or any
+//     copy failure removes the staging directory and publishes
+//     nothing. The manifest is written durably inside staging, last.
+//   * Restore verifies the snapshot, rejects a target that resolves
+//     inside the snapshot root (including through symlinks) or onto
+//     the snapshot file itself, stages verified copies beside the
+//     target, moves the old target and its -wal/-shm/-journal
+//     sidecars aside as rollback backups, installs the staged WAL
+//     (when the backup has one) and finally renames the staged
+//     database over the target as the commit point. Any in-process
+//     failure rolls the old files back; the old target is never
+//     overwritten in place. A process crash mid-swap can leave the
+//     target absent with the old files preserved under
+//     `.dbtools-old-*` names beside it and the new WAL possibly
+//     installed -- never a new database mixed with stale sidecars.
+//   * -shm is never restored as authoritative data: the target's
+//     -shm is removed and SQLite rebuilds it from the WAL. A stale
+//     -journal/-wal at the target is likewise moved aside and
+//     deleted on success, so it can never be replayed over the
+//     restore. A snapshot whose manifest claims a -journal is
+//     refused: capture refuses a hot journal, so such a manifest did
+//     not come from this tool.
+//   * Restore holds an exclusive advisory lock on the target
+//     (std.sys.Fs.lock_path sentinel beside it) for the whole swap.
 //
-// Consistency note: a file copy is only as consistent as the moment it
-// was taken. Checkpoint (PRAGMA wal_checkpoint(TRUNCATE)) and quiesce
-// writers before snapshotting a live database, or copy while no writer
-// is active. The -wal/-shm sidecars are copied alongside the main file
-// so a hot WAL is not silently dropped, and restore removes stale
-// sidecars at the target when the backup has none.
+// Consistency limit, stated plainly: this is still file copy, not the
+// SQLite Online Backup API. The before/after hash check detects a
+// writer that changes the database or WAL during capture and refuses
+// the snapshot instead of publishing a torn one, and a hot -journal
+// is refused outright; checkpoint and quiesce writers for a capture
+// that is guaranteed to succeed. Header checks validate the SQLite
+// page-size/structure fields and the WAL header/frame alignment;
+// they are not PRAGMA integrity_check.
 //
 // Time is explicit: callers pass `now_ms` (any epoch), which keeps
 // manifests and retention deterministic and testable without a clock.
@@ -42,12 +66,21 @@ pub struct Manifest {
     pub shm_present: bool
     pub shm_size: u64
     pub shm_sha256: str
+    pub journal_present: bool
+    pub journal_size: u64
+    pub journal_sha256: str
 }
 
 pub struct VerifyReport {
     pub name: str
     pub ok: bool
     pub problems: Vec<str>
+}
+
+priv struct FileState {
+    present: bool
+    size: u64
+    sha: str
 }
 
 const SQLITE_HEADER: str = "SQLite format 3"
@@ -99,10 +132,6 @@ priv fn unescape(s: str) -> str {
     out
 }
 
-priv fn num(s: str) -> u64 {
-    std.num.parse_u64(s) ?? 0
-}
-
 // Names become directory names under the root, so they are restricted to
 // a safe alphabet: no separators, no dot-segments, no leading dot/dash.
 pub fn valid_name(name: str) -> bool {
@@ -119,6 +148,99 @@ pub fn valid_name(name: str) -> bool {
         i = i + 1
     }
     true
+}
+
+// Lenient number parse for the ledger's own record format; manifest
+// decoding parses strictly and does not use this.
+priv fn num(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+priv fn file_size(path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.stat(path)?.len) } catch { _ => .Err("cannot stat ${path}") }
+}
+
+// lstat kind of `path`, or None when nothing stands there. Symlinks are
+// reported as Symlink, never followed.
+priv fn kind_of(path: str) -> Result<Option<std.sys.FileKind>, str> needs { std.sys.Fs } {
+    if !exists(path) { return .Ok(.None) }
+    try { .Ok(.Some(std.sys.Fs.stat(path)?.kind)) }
+    catch { _ => .Err("cannot stat ${path}") }
+}
+
+// Ok(true) when a regular file stands at `path`, Ok(false) when absent.
+// A symlink, directory or other kind is an error: snapshot, restore and
+// verify never follow or replace those implicitly.
+priv fn regular_or_absent(path: str, label: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let _r = kind_of(path)
+    match move _r {
+        .Err(e) => .Err(e.clone()),
+        .Ok(.None) => .Ok(false),
+        .Ok(.Some(.File)) => .Ok(true),
+        .Ok(.Some(.Symlink)) => .Err("${label} is a symlink, refusing: ${path}"),
+        .Ok(.Some(.Dir)) => .Err("${label} is a directory, refusing: ${path}"),
+        .Ok(.Some(.Other)) => .Err("${label} is not a regular file, refusing: ${path}"),
+    }
+}
+
+priv fn resolved(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.resolve(path)?) }
+    catch { _ => .Err("cannot resolve path: ${path}") }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { _ => false }
+}
+
+priv fn rename_r(from: str, to: str) -> Result<bool, str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(from, to)?
+        .Ok(true)
+    } catch { _ => .Err("cannot rename ${from} to ${to}") }
+}
+
+priv fn sync_file(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let fd_r: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open(path, .ReadWriteNoFollow)?)
+    } catch { _ => .Err("cannot open for sync: ${path}") }
+    let fd = match fd_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let ok: bool = try {
+        std.sys.Fs.sync(fd, .Stable)?
+        true
+    } catch { _ => false }
+    std.sys.Fs.close_quiet(move fd)
+    if ok { .Ok(true) } else { .Err("cannot sync ${path}") }
+}
+
+// Best-effort directory sync: durability of the rename itself. Failure
+// is reported by the caller only where it can still act on it.
+priv fn sync_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let d = if dir.is_empty() { "." } else { dir.clone() }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))?
+        true
+    } catch { _ => false }
+}
+
+// A non-existing sibling name in `dir` for staging/rollback files. The
+// leading dot keeps staging entries out of list_snapshots (valid_name
+// rejects them) and out of the way of applications.
+priv fn fresh_sibling(dir: str, prefix: str) -> str needs { std.sys.Fs } {
+    let seed = std.sys.Fs.temp_seed(prefix)
+    let i: u64 = 0
+    loop {
+        let candidate = join2(dir, "${prefix}${seed.0}-${seed.1}-${i}")
+        if !exists(candidate) || i >= 999 { return candidate }
+        i = i + 1
+    }
 }
 
 // ---------- SHA-256 ----------
@@ -141,14 +263,15 @@ priv fn hex_of(digest: [u8; 32]) -> str {
     buf.to_str() ?? ""
 }
 
-// Stream a file through SHA-256 in 64 KiB chunks.
+// Stream a file through SHA-256. Only a zero read is EOF: a short read
+// mid-file must not truncate the hash.
 pub fn file_sha256(path: str) -> Result<str, str> needs { std.sys.Fs } {
     let fd_r: Result<std.os.Fd, str> = try {
         .Ok(std.sys.Fs.open(path, .Read)?)
     } catch { _ => .Err("cannot open ${path}") }
     let fd = match fd_r {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
     let h = std.crypto.Sha256.new()
     let failed = false
@@ -157,48 +280,123 @@ pub fn file_sha256(path: str) -> Result<str, str> needs { std.sys.Fs } {
         let n: u64 = try { std.sys.Fs.read_some(fd, mut buf)? } catch { _ => { failed = true; 0 } }
         if failed || n == 0 { break }
         h.update(buf.view_of())
-        if n < CHUNK { break }
     }
     std.sys.Fs.close_quiet(move fd)
     if failed { return .Err("cannot read ${path}") }
     .Ok(hex_of(h.finish()))
 }
 
-priv fn file_size(path: str) -> Result<u64, str> needs { std.sys.Fs } {
-    try { .Ok(std.sys.Fs.stat(path)?.len) } catch { _ => .Err("cannot stat ${path}") }
-}
-
-priv fn exists(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(path)? } catch { _ => false }
-}
-
-// A SQLite database file starts with "SQLite format 3\0"; a zero-length
-// file is a valid empty database. Anything else is refused so a typo'd
-// path does not become a silently useless backup.
-pub fn is_sqlite_file(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+priv fn state_of(path: str, label: str) -> Result<FileState, str> needs { std.sys.Fs } {
+    let present = match regular_or_absent(path, label) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !present { return .Ok(FileState { present: false, size: 0, sha: "" }) }
     let size = match file_size(path) {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
-    if size == 0 { return .Ok(true) }
-    if size < 16 { return .Ok(false) }
+    let sha = match file_sha256(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    .Ok(FileState { present: true, size: size, sha: sha })
+}
+
+priv fn state_eq(a: FileState, b: FileState) -> bool {
+    a.present == b.present && a.size == b.size && a.sha == b.sha
+}
+
+// ---------- SQLite structure checks ----------
+
+priv fn read_head(path: str, count: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
     let fd_r: Result<std.os.Fd, str> = try {
         .Ok(std.sys.Fs.open(path, .Read)?)
     } catch { _ => .Err("cannot open ${path}") }
     let fd = match fd_r {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
-    let head: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, 0, 16)? } catch { _ => Vec.new<u8>() }
+    let head: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, 0, count)? } catch { _ => Vec.new<u8>() }
     std.sys.Fs.close_quiet(move fd)
-    if head.len() < 16 { return .Ok(false) }
+    .Ok(head)
+}
+
+// Page size from the database header, 0 for a zero-length (valid empty)
+// database or a structurally invalid file.
+priv fn sqlite_page_size(path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let size = match file_size(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if size == 0 { return .Ok(0) }
+    if size < 512 { return .Ok(0) }
+    let head = match read_head(path, 100) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if head.len() < 100 { return .Ok(0) }
     let i: u64 = 0
     loop {
         if i >= 15 { break }
-        if head[i] != SQLITE_HEADER.byte(i) { return .Ok(false) }
+        if head[i] != SQLITE_HEADER.byte(i) { return .Ok(0) }
         i = i + 1
     }
-    .Ok(head[15] == 0)
+    if head[15] != 0 { return .Ok(0) }
+    let raw = (head[16].to_u64() << 8) | head[17].to_u64()
+    let page = if raw == 1 { 65536 } else { raw }
+    if page < 512 || page > 65536 || (page & (page - 1)) != 0 { return .Ok(0) }
+    // File format write/read versions are 1 (legacy) or 2 (WAL); the
+    // payload fractions are fixed by the file format.
+    if head[18] < 1 || head[18] > 2 || head[19] < 1 || head[19] > 2 { return .Ok(0) }
+    if head[21] != 64 || head[22] != 32 || head[23] != 32 { return .Ok(0) }
+    if size % page != 0 { return .Ok(0) }
+    .Ok(page)
+}
+
+// A SQLite database file starts with "SQLite format 3\0", has a valid
+// page size, and its length is a whole number of pages; a zero-length
+// file is a valid empty database. Anything else is refused so a typo'd
+// path or a truncated copy does not become a silently useless backup.
+// This is a structure check, not PRAGMA integrity_check.
+pub fn is_sqlite_file(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let size = match file_size(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if size == 0 { return .Ok(true) }
+    let _r = sqlite_page_size(path)
+    match move _r {
+        .Ok(page) => .Ok(page > 0),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+// WAL header: magic 0x377f0682/83, version 3007000, page size matching
+// the database, then whole frames of 24 + page_size bytes. A zero-length
+// WAL is valid (checkpointed away). `page` 0 means the database is
+// empty/invalid, in which case a non-empty WAL cannot belong to it.
+priv fn wal_structure_ok(path: str, page: u64) -> Result<bool, str> needs { std.sys.Fs } {
+    let size = match file_size(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if size == 0 { return .Ok(true) }
+    if page == 0 || size < 32 { return .Ok(false) }
+    let head = match read_head(path, 32) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if head.len() < 32 { return .Ok(false) }
+    if head[0] != 55 || head[1] != 127 || head[2] != 6 { return .Ok(false) }
+    if head[3] != 130 && head[3] != 131 { return .Ok(false) }
+    let version = (head[4].to_u64() << 24) | (head[5].to_u64() << 16)
+        | (head[6].to_u64() << 8) | head[7].to_u64()
+    if version != 3007000 { return .Ok(false) }
+    let wal_page = (head[8].to_u64() << 24) | (head[9].to_u64() << 16)
+        | (head[10].to_u64() << 8) | head[11].to_u64()
+    if wal_page != page { return .Ok(false) }
+    .Ok((size - 32) % (24 + page) == 0)
 }
 
 // ---------- manifest encode / decode ----------
@@ -218,40 +416,108 @@ pub fn Manifest.encode(m: Manifest) -> str {
     out.push("shm_present=${if m.shm_present { 1u64 } else { 0u64 }}\n")
     out.push("shm_size=${m.shm_size}\n")
     out.push("shm_sha256=${m.shm_sha256}\n")
+    out.push("journal_present=${if m.journal_present { 1u64 } else { 0u64 }}\n")
+    out.push("journal_size=${m.journal_size}\n")
+    out.push("journal_sha256=${m.journal_sha256}\n")
     out
 }
 
+priv fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn sidecar_consistent(present: bool, size: u64, sha: str) -> bool {
+    if present { return is_hex64(sha) }
+    size == 0 && sha.is_empty()
+}
+
+// Strict decode: unknown or duplicate fields, non-numeric numbers,
+// non-0/1 booleans, an unknown kind, an invalid name, a parent that
+// does not match the kind, or a malformed/inconsistent checksum field
+// are all refused rather than guessed at. Manifests written before the
+// journal fields existed decode with journal absent.
 pub fn manifest_decode(text: str) -> Result<Manifest, str> {
     let m = Manifest {
         kind: "", name: "", parent: "", source: "", created_ms: 0,
         db_size: 0, db_sha256: "",
         wal_present: false, wal_size: 0, wal_sha256: "",
         shm_present: false, shm_size: 0, shm_sha256: "",
+        journal_present: false, journal_size: 0, journal_sha256: "",
     }
-    let format_ok = false
+    let seen = Vec.new<str>()
     for line in text.lines() {
         if line.is_empty() { continue }
         let eq: u64 = try { line.find("=")? } catch { _ => return .Err("bad manifest line: ${line}") }
         let key = line[0..eq]
         let value = unescape(line[eq + 1..line.len()])
-        if key == "format" { format_ok = value == "1" }
-        else if key == "kind" { m.kind = value }
+        if seen.contains(key) { return .Err("duplicate manifest field: ${key}") }
+        seen.push(key.clone())
+        if key == "format" {
+            if value != "1" { return .Err("unsupported manifest format") }
+        } else if key == "kind" { m.kind = value }
         else if key == "name" { m.name = value }
         else if key == "parent" { m.parent = value }
         else if key == "source" { m.source = value }
-        else if key == "created_ms" { m.created_ms = num(value) }
-        else if key == "db_size" { m.db_size = num(value) }
         else if key == "db_sha256" { m.db_sha256 = value }
-        else if key == "wal_present" { m.wal_present = value == "1" }
-        else if key == "wal_size" { m.wal_size = num(value) }
         else if key == "wal_sha256" { m.wal_sha256 = value }
-        else if key == "shm_present" { m.shm_present = value == "1" }
-        else if key == "shm_size" { m.shm_size = num(value) }
         else if key == "shm_sha256" { m.shm_sha256 = value }
+        else if key == "journal_sha256" { m.journal_sha256 = value }
+        else if key == "created_ms" || key == "db_size" || key == "wal_size"
+            || key == "shm_size" || key == "journal_size" {
+            let n: u64 = try { std.num.parse_u64(value)? }
+                catch { _ => return .Err("bad manifest number for ${key}: ${value}") }
+            if key == "created_ms" { m.created_ms = n }
+            else if key == "db_size" { m.db_size = n }
+            else if key == "wal_size" { m.wal_size = n }
+            else if key == "shm_size" { m.shm_size = n }
+            else { m.journal_size = n }
+        } else if key == "wal_present" || key == "shm_present" || key == "journal_present" {
+            if value != "0" && value != "1" {
+                return .Err("bad manifest boolean for ${key}: ${value}")
+            }
+            if key == "wal_present" { m.wal_present = value == "1" }
+            else if key == "shm_present" { m.shm_present = value == "1" }
+            else { m.journal_present = value == "1" }
+        } else {
+            return .Err("unknown manifest field: ${key}")
+        }
     }
-    if !format_ok { return .Err("unsupported manifest format") }
-    if m.name.is_empty() || m.db_sha256.len() != 64 {
-        return .Err("manifest is missing name or db_sha256")
+    let required = Vec.new<str>()
+    for k in ["format", "kind", "name", "parent", "source", "created_ms",
+        "db_size", "db_sha256", "wal_present", "wal_size", "wal_sha256",
+        "shm_present", "shm_size", "shm_sha256"] {
+        required.push(k.clone())
+    }
+    for k in required {
+        if !seen.contains(k) { return .Err("manifest is missing field: ${k}") }
+    }
+    if m.kind != "snapshot" && m.kind != "branch" && m.kind != "backup" {
+        return .Err("unknown manifest kind: ${m.kind}")
+    }
+    if !valid_name(m.name) { return .Err("invalid manifest name: ${m.name}") }
+    if m.kind == "branch" {
+        if !valid_name(m.parent) { return .Err("branch manifest has invalid parent: ${m.parent}") }
+    } else if !m.parent.is_empty() {
+        return .Err("${m.kind} manifest must not name a parent: ${m.parent}")
+    }
+    if !is_hex64(m.db_sha256) { return .Err("manifest db_sha256 is not 64 hex chars") }
+    if !sidecar_consistent(m.wal_present, m.wal_size, m.wal_sha256) {
+        return .Err("manifest wal fields are inconsistent")
+    }
+    if !sidecar_consistent(m.shm_present, m.shm_size, m.shm_sha256) {
+        return .Err("manifest shm fields are inconsistent")
+    }
+    if !sidecar_consistent(m.journal_present, m.journal_size, m.journal_sha256) {
+        return .Err("manifest journal fields are inconsistent")
     }
     .Ok(m)
 }
@@ -260,33 +526,39 @@ pub fn snapshot_dir(root: str, name: str) -> str {
     join2(root, name)
 }
 
+// The manifest is bound to its directory: a manifest whose name does
+// not match the directory it was read from is refused, so list/prune
+// can never act on a different snapshot than the one they inspected.
+// A symlinked snapshot directory is refused for the same reason.
 pub fn read_manifest(root: str, name: str) -> Result<Manifest, str> needs { std.sys.Fs } {
     if !valid_name(name) { return .Err("invalid name: ${name}") }
-    let path = join2(join2(root, name), "manifest.txt")
+    let dir = join2(root, name)
+    let _r = kind_of(dir)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(.Some(.Dir)) => {},
+        .Ok(.Some(.Symlink)) => return .Err("snapshot directory is a symlink, refusing: ${dir}"),
+        .Ok(_) => return .Err("no snapshot directory: ${dir}"),
+    }
+    let path = join2(dir, "manifest.txt")
     let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err("no manifest for ${name} under ${root}") }
-    manifest_decode(text)
+    let m = match manifest_decode(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if m.name != name {
+        return .Err("manifest name ${m.name} does not match directory ${name}, refusing")
+    }
+    .Ok(m)
 }
 
 // ---------- create snapshot / branch / backup ----------
 
-priv fn copy_sidecar(src: str, dst: str) -> Result<(bool, u64, str), str> needs { std.sys.Fs } {
-    if !exists(src) { return .Ok((false, 0, "")) }
-    let copied: Result<u64, str> = try {
-        .Ok(std.sys.Fs.copy_file(src, dst)?)
+priv fn copy_checked(src: str, dst: str) -> Result<bool, str> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.copy_file(src, dst)?
+        .Ok(true)
     } catch { _ => .Err("cannot copy ${src} to ${dst}") }
-    match copied {
-        .Err(e) => return .Err(e),
-        .Ok(_) => {},
-    }
-    let size = match file_size(dst) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
-    let sha = match file_sha256(dst) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
-    .Ok((true, size, sha))
 }
 
 priv fn create_like(
@@ -294,77 +566,199 @@ priv fn create_like(
 ) -> Result<Manifest, str> needs { std.sys.Fs } {
     if root.is_empty() { return .Err("root must not be empty") }
     if !valid_name(name) { return .Err("invalid name: ${name}") }
-    if !exists(source_db) { return .Err("source does not exist: ${source_db}") }
+    let src_present = match regular_or_absent(source_db, "source") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !src_present { return .Err("source does not exist: ${source_db}") }
+    // A hot rollback journal means a transaction is in flight or crash
+    // recovery is pending; copying now could capture a torn database.
+    if exists("${source_db}-journal") {
+        return .Err("source has a hot -journal, checkpoint/quiesce before capture: ${source_db}-journal")
+    }
     let sqlite = match is_sqlite_file(source_db) {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
-    if !sqlite { return .Err("source is not a SQLite database file: ${source_db}") }
+    if !sqlite { return .Err("source is not a structurally valid SQLite database file: ${source_db}") }
     let dir = join2(root, name)
     if exists(dir) { return .Err("${kind} already exists: ${name}") }
     let made: Result<bool, str> = try {
-        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(root)?
         .Ok(true)
-    } catch { _ => .Err("cannot create directory ${dir}") }
+    } catch { _ => .Err("cannot create directory ${root}") }
     match made {
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
-    // From here on, any failure removes the partial directory so a
-    // half-written snapshot is never listed or restored.
-    let db_dst = join2(dir, "db.sqlite")
-    let result = create_files(dir, db_dst, name, kind, parent, source_db, now_ms)
-    match result {
-        .Ok(m) => .Ok(m),
+    if exists(dir) { return .Err("${kind} already exists: ${name}") }
+    // Claim an exclusive staging directory inside the root (same
+    // filesystem, so the publish rename is atomic). create_dir fails
+    // when the name is taken, so two creators never share staging.
+    let seed = std.sys.Fs.temp_seed(name)
+    let staging = ""
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        let candidate = join2(root, ".tmp-${name}-${seed.0}-${seed.1}-${i}")
+        let claimed: bool = try {
+            std.sys.Fs.create_dir(candidate)?
+            true
+        } catch { _ => false }
+        if claimed { staging = candidate; break }
+        i = i + 1
+    }
+    if staging.is_empty() { return .Err("cannot create staging directory under ${root}") }
+    let result = create_files(staging, name, kind, parent, source_db, now_ms)
+    let m = match result {
+        .Ok(v) => v,
         .Err(e) => {
-            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
+            remove_quiet(staging)
+            return .Err(e)
+        }
+    }
+    // Publish: rename staging onto the final name. If another creator
+    // won the race the final directory is non-empty and the rename (or
+    // the exists check) refuses; the winner is never overwritten.
+    if exists(dir) {
+        remove_quiet(staging)
+        return .Err("${kind} already exists: ${name}")
+    }
+    let _r = rename_r(staging, dir)
+    match move _r {
+        .Err(e) => {
+            remove_quiet(staging)
             .Err(e)
+        }
+        .Ok(_) => {
+            let _ = sync_dir(root)
+            .Ok(m)
         }
     }
 }
 
 priv fn create_files(
-    dir: str, db_dst: str, name: str, kind: str, parent: str,
+    staging: str, name: str, kind: str, parent: str,
     source_db: str, now_ms: u64,
 ) -> Result<Manifest, str> needs { std.sys.Fs } {
-    let copied: Result<u64, str> = try {
-        .Ok(std.sys.Fs.copy_file(source_db, db_dst)?)
-    } catch { _ => .Err("cannot copy ${source_db} to ${db_dst}") }
-    match copied {
-        .Err(e) => return .Err(e),
+    // Hash the source set before copying; after copying, the copies
+    // must equal that state and the source must still equal it. Any
+    // writer activity in between refuses the capture.
+    let before_db = match state_of(source_db, "source") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let before_wal = match state_of("${source_db}-wal", "source -wal") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let before_shm = match state_of("${source_db}-shm", "source -shm") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let db_dst = join2(staging, "db.sqlite")
+    let _r = copy_checked(source_db, db_dst)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
-    let wal = match copy_sidecar("${source_db}-wal", "${db_dst}-wal") {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
+    if before_wal.present {
+        let _r = copy_checked("${source_db}-wal", "${db_dst}-wal")
+        match move _r {
+            .Err(e) => return .Err(e.clone()),
+            .Ok(_) => {},
+        }
     }
-    let shm = match copy_sidecar("${source_db}-shm", "${db_dst}-shm") {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
+    if before_shm.present {
+        let _r = copy_checked("${source_db}-shm", "${db_dst}-shm")
+        match move _r {
+            .Err(e) => return .Err(e.clone()),
+            .Ok(_) => {},
+        }
     }
-    let db_size = match file_size(db_dst) {
+    let copied_db = match state_of(db_dst, "copied db") {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
-    let db_sha = match file_sha256(db_dst) {
+    let copied_wal = match state_of("${db_dst}-wal", "copied -wal") {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
+    }
+    let copied_shm = match state_of("${db_dst}-shm", "copied -shm") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !state_eq(copied_db, before_db) || !state_eq(copied_wal, before_wal)
+        || !state_eq(copied_shm, before_shm) {
+        return .Err("source changed during capture, refusing torn snapshot: ${source_db}")
+    }
+    let after_db = match state_of(source_db, "source") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let after_wal = match state_of("${source_db}-wal", "source -wal") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let after_shm = match state_of("${source_db}-shm", "source -shm") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if exists("${source_db}-journal")
+        || !state_eq(after_db, before_db) || !state_eq(after_wal, before_wal)
+        || !state_eq(after_shm, before_shm) {
+        return .Err("source changed during capture, refusing torn snapshot: ${source_db}")
+    }
+    // Structure of the captured set itself, before any manifest exists.
+    let page = match sqlite_page_size(db_dst) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if before_db.size > 0 && page == 0 {
+        return .Err("captured database is structurally invalid: ${source_db}")
+    }
+    if before_wal.present {
+        let wal_ok = match wal_structure_ok("${db_dst}-wal", page) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.clone()),
+        }
+        if !wal_ok {
+            return .Err("captured -wal is structurally invalid (hot or torn WAL?): ${source_db}-wal")
+        }
+    }
+    let _r = sync_file(db_dst)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    if before_wal.present {
+        let _r = sync_file("${db_dst}-wal")
+        match move _r {
+            .Err(e) => return .Err(e.clone()),
+            .Ok(_) => {},
+        }
     }
     let m = Manifest {
         kind: kind.clone(), name: name.clone(), parent: parent.clone(),
         source: source_db.clone(), created_ms: now_ms,
-        db_size: db_size, db_sha256: db_sha,
-        wal_present: wal.0, wal_size: wal.1, wal_sha256: wal.2,
-        shm_present: shm.0, shm_size: shm.1, shm_sha256: shm.2,
+        db_size: before_db.size, db_sha256: before_db.sha.clone(),
+        wal_present: before_wal.present, wal_size: before_wal.size,
+        wal_sha256: before_wal.sha.clone(),
+        shm_present: before_shm.present, shm_size: before_shm.size,
+        shm_sha256: before_shm.sha.clone(),
+        journal_present: false, journal_size: 0, journal_sha256: "",
     }
+    // Manifest last, durably (write = sibling temp + fsync + rename +
+    // parent sync), so a published snapshot always has a whole manifest.
     let written: Result<bool, str> = try {
-        std.sys.Fs.write_atomic(join2(dir, "manifest.txt"), std.bytes.of_str(m.encode()))?
+        std.sys.Fs.write(join2(staging, "manifest.txt"), std.bytes.of_str(m.encode()))?
         .Ok(true)
-    } catch { _ => .Err("cannot write manifest in ${dir}") }
+    } catch { _ => .Err("cannot write manifest in ${staging}") }
     match written {
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
+    let _ = sync_dir(staging)
     .Ok(m)
 }
 
@@ -381,14 +775,14 @@ pub fn backup_create(
 }
 
 // Branch from an existing snapshot/branch/backup: the parent is verified
-// against its manifest first, then its files are copied into the new
+// against its manifest first, then its files are captured into the new
 // branch directory. Afterwards the two are fully independent.
 pub fn branch_create(
     root: str, name: str, parent_name: str, now_ms: u64,
 ) -> Result<Manifest, str> needs { std.sys.Fs } {
     let report = match verify(root, parent_name) {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
     if !report.ok {
         return .Err("parent ${parent_name} failed verification: ${std.text.join(report.problems, "; ")}")
@@ -404,13 +798,19 @@ priv fn check_file(
     present: bool, want_size: u64, want_sha: str,
 ) -> Vec<str> needs { std.sys.Fs } {
     let out = problems
-    if !present {
-        if exists(path) { out.push("${label}: unexpected file present: ${path}") }
-        return out
-    }
-    if !exists(path) {
-        out.push("${label}: missing file: ${path}")
-        return out
+    let _r = regular_or_absent(path, label)
+    match move _r {
+        .Err(e) => { out.push(e.clone()); return out },
+        .Ok(found) => {
+            if !present {
+                if found { out.push("${label}: unexpected file present: ${path}") }
+                return out
+            }
+            if !found {
+                out.push("${label}: missing file: ${path}")
+                return out
+            }
+        }
     }
     let size = match file_size(path) {
         .Ok(v) => v,
@@ -432,13 +832,35 @@ priv fn check_file(
 pub fn verify(root: str, name: str) -> Result<VerifyReport, str> needs { std.sys.Fs } {
     let m = match read_manifest(root, name) {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
     let db = join2(join2(root, name), "db.sqlite")
     let problems = Vec.new<str>()
     let problems = check_file(move problems, "db", db, true, m.db_size, m.db_sha256)
     let problems = check_file(move problems, "wal", "${db}-wal", m.wal_present, m.wal_size, m.wal_sha256)
     let problems = check_file(move problems, "shm", "${db}-shm", m.shm_present, m.shm_size, m.shm_sha256)
+    let problems = check_file(move problems, "journal", "${db}-journal", m.journal_present, m.journal_size, m.journal_sha256)
+    if m.journal_present {
+        problems.push("journal: manifest claims a -journal; capture refuses hot journals, so this snapshot is not trusted")
+    }
+    // Structure, not just self-consistency: a header-valid but truncated
+    // database or a torn WAL must not verify ok.
+    let _r = sqlite_page_size(db)
+    match move _r {
+        .Ok(page) => {
+            if m.db_size > 0 && page == 0 {
+                problems.push("db: structurally invalid SQLite file (header/page size/length)")
+            } else if m.wal_present {
+                let _r = wal_structure_ok("${db}-wal", page)
+                match move _r {
+                    .Ok(true) => {},
+                    .Ok(false) => problems.push("wal: structurally invalid WAL (magic/version/page size/frame alignment)"),
+                    .Err(e) => problems.push("wal: ${e}"),
+                }
+            }
+        }
+        .Err(e) => problems.push("db: ${e}"),
+    }
     .Ok(VerifyReport { name: name.clone(), ok: problems.is_empty(), problems: problems })
 }
 
@@ -451,13 +873,15 @@ pub fn list_snapshots(root: str) -> Result<Vec<Manifest>, str> needs { std.sys.F
     for entry in entries {
         if entry.kind != .Dir { continue }
         if !valid_name(entry.name) { continue }
-        match read_manifest(root, entry.name) {
+        let _r = read_manifest(root, entry.name)
+        match move _r {
             .Ok(m) => out.push(m),
             .Err(_) => {},
         }
     }
     // Fs.list is sorted by name on the host layer; sort again so the
-    // order is guaranteed on every layer.
+    // order is guaranteed on every layer. read_manifest binds each
+    // manifest to its directory, so m.name is the directory name.
     let i: u64 = 1
     loop {
         if i >= out.len() { break }
@@ -479,10 +903,12 @@ pub fn snapshot_delete(root: str, name: str) -> Result<bool, str> needs { std.sy
     if !valid_name(name) { return .Err("invalid name: ${name}") }
     let dir = join2(root, name)
     if !exists(dir) { return .Ok(false) }
-    // Refuse to delete a directory that is not one of ours.
-    match read_manifest(root, name) {
+    // Refuse to delete a directory that is not one of ours (read_manifest
+    // also refuses symlinked directories and name mismatches).
+    let _r = read_manifest(root, name)
+    match move _r {
         .Ok(_) => {},
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
     try {
         std.sys.Fs.remove_tree(dir)?
@@ -498,7 +924,7 @@ pub fn prune(
 ) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let all = match list_snapshots(root) {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
     let picked = Vec.new<Manifest>()
     for m in all {
@@ -528,9 +954,10 @@ pub fn prune(
     let k: u64 = 0
     loop {
         if k >= excess { break }
-        match snapshot_delete(root, picked[k].name) {
+        let _r = snapshot_delete(root, picked[k].name)
+        match move _r {
             .Ok(_) => deleted.push(picked[k].name.clone()),
-            .Err(e) => return .Err(e),
+            .Err(e) => return .Err(e.clone()),
         }
         k = k + 1
     }
@@ -539,31 +966,54 @@ pub fn prune(
 
 // ---------- restore ----------
 
-// Restore a snapshot/branch/backup onto `target_db`. The stored files
-// are verified against the manifest before anything is touched, an
-// existing target is only replaced when `overwrite` is true, stale
-// -wal/-shm sidecars at the target are removed when the backup has
-// none, and the restored file is re-hashed afterwards.
+// Restore a snapshot/branch/backup onto `target_db` atomically; see the
+// protocol at the top of this file. The stored files are verified
+// before anything is touched, an existing target (or any of its
+// sidecars) is only replaced when `overwrite` is true, and a target
+// resolving inside the snapshot root or onto the snapshot itself is
+// refused, so a restore can never destroy its own backup.
 pub fn restore(
     root: str, name: str, target_db: str, overwrite: bool,
 ) -> Result<Manifest, str> needs { std.sys.Fs } {
     if target_db.is_empty() { return .Err("target must not be empty") }
     let m = match read_manifest(root, name) {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
+    }
+    if m.journal_present {
+        return .Err("${name} claims a -journal in its manifest, not restoring")
     }
     let report = match verify(root, name) {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
     if !report.ok {
         return .Err("${name} failed verification, not restoring: ${std.text.join(report.problems, "; ")}")
     }
-    if exists(target_db) && !overwrite {
-        return .Err("target already exists (pass overwrite=true): ${target_db}")
+    // Alias guard before creating anything: resolve folds `.`/`..` and
+    // expands symlinks, so a symlinked target into the backup is caught.
+    let root_resolved = match resolved(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let target_resolved = match resolved(target_db) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
     }
     let src_db = join2(join2(root, name), "db.sqlite")
-    // Ensure the target's parent directory exists.
+    let src_resolved = match resolved(src_db) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if target_resolved == root_resolved || target_resolved == src_resolved
+        || std.path.is_under_in(std.path.host_flavor(), target_resolved, root_resolved) {
+        return .Err("target resolves inside the snapshot root, refusing to restore over the backup: ${target_db}")
+    }
+    let _r = check_target(target_db, overwrite)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
     let parent: str = try { std.path.parent(target_db)? } catch { _ => "" }
     if !parent.is_empty() && !exists(parent) {
         let made: Result<bool, str> = try {
@@ -571,53 +1021,216 @@ pub fn restore(
             .Ok(true)
         } catch { _ => .Err("cannot create directory ${parent}") }
         match made {
-            .Err(e) => return .Err(e),
+            .Err(e) => return .Err(e.clone()),
             .Ok(_) => {},
         }
     }
-    let copied: Result<u64, str> = try {
-        .Ok(std.sys.Fs.copy_file(src_db, target_db)?)
-    } catch { _ => .Err("cannot copy ${src_db} to ${target_db}") }
-    match copied {
-        .Err(e) => return .Err(e),
-        .Ok(_) => {},
-    }
-    let wal_r = restore_sidecar("${src_db}-wal", "${target_db}-wal", m.wal_present)
-    match wal_r {
-        .Err(e) => return .Err(e),
-        .Ok(_) => {},
-    }
-    let shm_r = restore_sidecar("${src_db}-shm", "${target_db}-shm", m.shm_present)
-    match shm_r {
-        .Err(e) => return .Err(e),
-        .Ok(_) => {},
-    }
-    let sha = match file_sha256(target_db) {
+    // Exclusive advisory lock on the target for the whole swap, so two
+    // restores (or a restore racing another dbtools writer) cannot
+    // interleave their renames.
+    let lock_r: Result<std.sys.Fs.Lock, str> = try {
+        .Ok(std.sys.Fs.lock_path(target_db)?)
+    } catch { _ => .Err("cannot lock target: ${target_db}") }
+    let lock = match lock_r {
         .Ok(v) => v,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(e.clone()),
     }
-    if sha != m.db_sha256 {
-        return .Err("restored file checksum mismatch: ${sha} != ${m.db_sha256}")
+    let result = restore_locked(root, name, target_db, overwrite, parent)
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+priv fn check_target(target_db: str, overwrite: bool) -> Result<bool, str> needs { std.sys.Fs } {
+    let any_present = false
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = "${target_db}${suffix}"
+        let _r = regular_or_absent(path, "target${suffix}")
+        match move _r {
+            .Err(e) => return .Err(e.clone()),
+            .Ok(true) => { any_present = true },
+            .Ok(false) => {},
+        }
     }
+    if any_present && !overwrite {
+        return .Err("target or its sidecars already exist (pass overwrite=true): ${target_db}")
+    }
+    .Ok(true)
+}
+
+priv fn restore_locked(
+    root: str, name: str, target_db: str, overwrite: bool, parent: str,
+) -> Result<Manifest, str> needs { std.sys.Fs } {
+    // Re-verify under the lock: the snapshot may have changed since the
+    // pre-check, and the staged copies are hashed against this manifest.
+    let m = match read_manifest(root, name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if m.journal_present {
+        return .Err("${name} claims a -journal in its manifest, not restoring")
+    }
+    let report = match verify(root, name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !report.ok {
+        return .Err("${name} failed verification, not restoring: ${std.text.join(report.problems, "; ")}")
+    }
+    let _r = check_target(target_db, overwrite)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    let src_db = join2(join2(root, name), "db.sqlite")
+    // Stage verified copies beside the target (same filesystem).
+    let stage_db = fresh_sibling(parent, ".dbtools-stage-db-")
+    let stage_wal = fresh_sibling(parent, ".dbtools-stage-wal-")
+    let staged = stage_files(src_db, stage_db, stage_wal, m)
+    match staged {
+        .Err(e) => {
+            remove_quiet(stage_db)
+            remove_quiet(stage_wal)
+            return .Err(e)
+        }
+        .Ok(_) => {},
+    }
+    // Move the old set aside as rollback backups, database first so a
+    // crash never leaves an old database beside missing/moved sidecars
+    // for SQLite to open. -shm and -journal are moved aside too and
+    // never reinstalled: SQLite rebuilds -shm from the WAL, and a stale
+    // journal must not replay over the restore.
+    let old_db = match move_aside(target_db, parent) {
+        .Ok(v) => v,
+        .Err(e) => {
+            remove_quiet(stage_db)
+            remove_quiet(stage_wal)
+            return .Err(e)
+        }
+    }
+    let old_wal = match move_aside("${target_db}-wal", parent) {
+        .Ok(v) => v,
+        .Err(e) => {
+            rollback(target_db, old_db, "", "", "")
+            remove_quiet(stage_db)
+            remove_quiet(stage_wal)
+            return .Err(e)
+        }
+    }
+    let old_shm = match move_aside("${target_db}-shm", parent) {
+        .Ok(v) => v,
+        .Err(e) => {
+            rollback(target_db, old_db, old_wal, "", "")
+            remove_quiet(stage_db)
+            remove_quiet(stage_wal)
+            return .Err(e)
+        }
+    }
+    let old_journal = match move_aside("${target_db}-journal", parent) {
+        .Ok(v) => v,
+        .Err(e) => {
+            rollback(target_db, old_db, old_wal, old_shm, "")
+            remove_quiet(stage_db)
+            remove_quiet(stage_wal)
+            return .Err(e)
+        }
+    }
+    // Install: WAL first, database last as the commit point.
+    if m.wal_present {
+        let _r = rename_r(stage_wal, "${target_db}-wal")
+        match move _r {
+            .Err(e) => {
+                rollback(target_db, old_db, old_wal, old_shm, old_journal)
+                remove_quiet(stage_db)
+                remove_quiet(stage_wal)
+                return .Err(e)
+            }
+            .Ok(_) => {},
+        }
+    }
+    let _r = rename_r(stage_db, target_db)
+    match move _r {
+        .Err(e) => {
+            if m.wal_present { remove_quiet("${target_db}-wal") }
+            rollback(target_db, old_db, old_wal, old_shm, old_journal)
+            remove_quiet(stage_db)
+            remove_quiet(stage_wal)
+            return .Err(e)
+        }
+        .Ok(_) => {},
+    }
+    let _ = sync_dir(parent)
+    // Success: drop the rollback backups and any staging leftovers.
+    remove_quiet(old_db)
+    remove_quiet(old_wal)
+    remove_quiet(old_shm)
+    remove_quiet(old_journal)
+    remove_quiet(stage_db)
+    remove_quiet(stage_wal)
+    let _ = sync_dir(parent)
     .Ok(m)
 }
 
-priv fn restore_sidecar(
-    src: str, dst: str, present: bool,
+priv fn stage_files(
+    src_db: str, stage_db: str, stage_wal: str, m: Manifest,
 ) -> Result<bool, str> needs { std.sys.Fs } {
-    if present {
-        try {
-            let _ = std.sys.Fs.copy_file(src, dst)?
-            .Ok(true)
-        } catch { _ => .Err("cannot copy ${src} to ${dst}") }
-    } else if exists(dst) {
-        // A stale WAL next to a restored database would be replayed by
-        // SQLite on open and corrupt the restore; remove it.
-        try {
-            std.sys.Fs.remove(dst)?
-            .Ok(true)
-        } catch { _ => .Err("cannot remove stale sidecar ${dst}") }
-    } else {
-        .Ok(true)
+    let _r = copy_checked(src_db, stage_db)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
     }
+    let sha = match file_sha256(stage_db) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if sha != m.db_sha256 {
+        return .Err("staged restore checksum mismatch: ${sha} != ${m.db_sha256}")
+    }
+    let _r = sync_file(stage_db)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    if m.wal_present {
+        let _r = copy_checked("${src_db}-wal", stage_wal)
+        match move _r {
+            .Err(e) => return .Err(e.clone()),
+            .Ok(_) => {},
+        }
+        let wal_sha = match file_sha256(stage_wal) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.clone()),
+        }
+        if wal_sha != m.wal_sha256 {
+            return .Err("staged WAL checksum mismatch: ${wal_sha} != ${m.wal_sha256}")
+        }
+        let _r = sync_file(stage_wal)
+        match move _r {
+            .Err(e) => return .Err(e.clone()),
+            .Ok(_) => {},
+        }
+    }
+    .Ok(true)
+}
+
+// Rename `path` to a fresh rollback name beside the target; "" when
+// nothing stands at `path`.
+priv fn move_aside(path: str, parent: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !exists(path) { return .Ok("") }
+    let backup = fresh_sibling(parent, ".dbtools-old-")
+    let _r = rename_r(path, backup)
+    match move _r {
+        .Err(e) => .Err(e.clone()),
+        .Ok(_) => .Ok(backup),
+    }
+}
+
+// Put moved-aside files back, sidecars first and the database last.
+// Best effort per file: every rename is same-directory.
+priv fn rollback(
+    target_db: str, old_db: str, old_wal: str, old_shm: str, old_journal: str,
+) needs { std.sys.Fs } {
+    if !old_journal.is_empty() { let _ = rename_r(old_journal, "${target_db}-journal") }
+    if !old_shm.is_empty() { let _ = rename_r(old_shm, "${target_db}-shm") }
+    if !old_wal.is_empty() { let _ = rename_r(old_wal, "${target_db}-wal") }
+    if !old_db.is_empty() { let _ = rename_r(old_db, target_db) }
 }
