@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_dbtools; not part of the library.
+Package {
+    name: "bloodstack_dbtools_example"
+    version: "0.1.0"
+    entry: "bloodstack_dbtools.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bloodstack_dbtools", source: .Path { path: ".." }, caps: [] }
+    ]
+}
