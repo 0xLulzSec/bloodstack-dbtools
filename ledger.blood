@@ -1,0 +1,212 @@
+namespace bloodstack_dbtools
+
+// Migration ledger: which migrations have been applied to a database,
+// with the SHA-256 of each migration's SQL so edited-after-apply drift
+// is detectable. The ledger is a plain text file (one tab-separated,
+// checksummed record per line) that lives next to the database or
+// wherever the caller keeps it; every change rewrites it atomically.
+//
+// Record format:
+//     version \t name \t sha256(sql) \t applied_ms \t #sha256(fields)
+//
+// A line whose trailing checksum does not match is corruption and
+// opening the ledger fails rather than guessing. Recording the same
+// version twice is refused: with identical SQL it is a duplicate, with
+// different SQL it is drift, and both are reported distinctly.
+
+pub struct Migration {
+    pub version: u64
+    pub name: str
+    pub sql: str
+}
+
+pub struct LedgerEntry {
+    pub version: u64
+    pub name: str
+    pub checksum: str
+    pub applied_ms: u64
+}
+
+pub struct Ledger {
+    pub path: str
+    pub entries: Vec<LedgerEntry>
+}
+
+priv fn ledger_line(e: LedgerEntry) -> str {
+    let body = "${e.version}\t${escape(e.name)}\t${e.checksum}\t${e.applied_ms}"
+    "${body}\t#${sha256_hex_str(body)}\n"
+}
+
+priv fn ledger_parse(text: str) -> Result<Vec<LedgerEntry>, str> {
+    let out = Vec.new<LedgerEntry>()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() != 5 { return .Err("corrupt ledger line: ${line}") }
+        let body = std.text.join(parts.slice(0, 4), "\t")
+        if parts[4] != "#${sha256_hex_str(body)}" {
+            return .Err("ledger checksum mismatch (corrupt or edited): ${line}")
+        }
+        let version: u64 = try { std.num.parse_u64(parts[0])? } catch { _ => return .Err("bad version in ledger line: ${line}") }
+        for existing in out {
+            if existing.version == version {
+                return .Err("duplicate version ${version} in ledger")
+            }
+        }
+        out.push(LedgerEntry {
+            version: version,
+            name: unescape(parts[1]),
+            checksum: parts[2].clone(),
+            applied_ms: num(parts[3]),
+        })
+    }
+    .Ok(out)
+}
+
+// Open (or start) the ledger at `path`. An empty path gives a volatile
+// in-memory ledger that never touches disk.
+pub fn Ledger.open(path: str) -> Result<Ledger, str> needs { std.sys.Fs } {
+    if path.is_empty() || !exists(path) {
+        return .Ok(Ledger { path: path.clone(), entries: Vec.new<LedgerEntry>() })
+    }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err("cannot read ledger ${path}") }
+    match ledger_parse(text) {
+        .Ok(entries) => .Ok(Ledger { path: path.clone(), entries: entries }),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn Ledger.save(l: Ledger) -> Result<bool, str> needs { std.sys.Fs } {
+    if l.path.is_empty() { return .Ok(true) }
+    let out = ""
+    for e in l.entries { out.push(ledger_line(e)) }
+    let parent: str = try { std.path.parent(l.path)? } catch { _ => "" }
+    if !parent.is_empty() && !exists(parent) {
+        let made: Result<bool, str> = try {
+            std.sys.Fs.make_dir_all(parent)?
+            .Ok(true)
+        } catch { _ => .Err("cannot create directory ${parent}") }
+        match made {
+            .Err(e) => return .Err(e),
+            .Ok(_) => {},
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(l.path, std.bytes.of_str(out))?
+        .Ok(true)
+    } catch { _ => .Err("cannot write ledger ${l.path}") }
+}
+
+pub fn Ledger.is_applied(l: Ledger, version: u64) -> bool {
+    for e in l.entries {
+        if e.version == version { return true }
+    }
+    false
+}
+
+pub fn Ledger.current_version(l: Ledger) -> u64 {
+    let best: u64 = 0
+    for e in l.entries {
+        if e.version > best { best = e.version }
+    }
+    best
+}
+
+pub fn Ledger.find(l: Ledger, version: u64) -> Option<LedgerEntry> {
+    for e in l.entries {
+        if e.version == version { return .Some(e.clone()) }
+    }
+    .None
+}
+
+// Record a migration as applied. Refuses version 0, a duplicate
+// version, a duplicate name, and — distinctly — the same version with
+// different SQL (drift). The entry is persisted before it is kept in
+// memory, so a failed write leaves the ledger unchanged.
+pub fn Ledger.record(
+    mut l: Ledger, migration: Migration, now_ms: u64,
+) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
+    if migration.version == 0 { return .Err("migration version must be >= 1") }
+    if migration.name.is_empty() { return .Err("migration name must not be empty") }
+    let checksum = sha256_hex_str(migration.sql)
+    for e in l.entries {
+        if e.version == migration.version {
+            if e.checksum == checksum {
+                return .Err("migration ${migration.version} (${e.name}) is already applied")
+            }
+            return .Err("migration ${migration.version} drift: applied checksum ${e.checksum} != current ${checksum}")
+        }
+        if e.name == migration.name {
+            return .Err("migration name already applied at version ${e.version}: ${migration.name}")
+        }
+    }
+    let entry = LedgerEntry {
+        version: migration.version,
+        name: migration.name.clone(),
+        checksum: checksum,
+        applied_ms: now_ms,
+    }
+    let next = Ledger { path: l.path.clone(), entries: l.entries.clone() }
+    next.entries.push(entry.clone())
+    match next.save() {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    l.entries = next.entries
+    .Ok(entry)
+}
+
+// Remove a version from the ledger (after rolling it back). Returns
+// false when the version was not applied.
+pub fn Ledger.record_rollback(
+    mut l: Ledger, version: u64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if !l.is_applied(version) { return .Ok(false) }
+    let kept = Vec.new<LedgerEntry>()
+    for e in l.entries {
+        if e.version != version { kept.push(e.clone()) }
+    }
+    let next = Ledger { path: l.path.clone(), entries: kept }
+    match next.save() {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    l.entries = next.entries
+    .Ok(true)
+}
+
+// Migrations from `all` that have not been applied yet, in the order
+// given (callers pass them sorted by version).
+pub fn Ledger.pending(l: Ledger, all: Vec<Migration>) -> Vec<Migration> {
+    let out = Vec.new<Migration>()
+    for m in all {
+        if !l.is_applied(m.version) { out.push(m.clone()) }
+    }
+    out
+}
+
+// Cross-check the ledger against the migration set the code ships:
+// applied-but-unknown versions and checksum drift are problems.
+// Returns the problem list; empty means clean.
+pub fn Ledger.verify_against(l: Ledger, all: Vec<Migration>) -> Vec<str> {
+    let problems = Vec.new<str>()
+    for e in l.entries {
+        let found = false
+        for m in all {
+            if m.version == e.version {
+                found = true
+                let checksum = sha256_hex_str(m.sql)
+                if checksum != e.checksum {
+                    problems.push("migration ${e.version} (${e.name}) drift: applied ${e.checksum} != current ${checksum}")
+                }
+                if m.name != e.name {
+                    problems.push("migration ${e.version} renamed: applied as ${e.name}, now ${m.name}")
+                }
+            }
+        }
+        if !found {
+            problems.push("migration ${e.version} (${e.name}) is applied but not in the migration set")
+        }
+    }
+    problems
+}

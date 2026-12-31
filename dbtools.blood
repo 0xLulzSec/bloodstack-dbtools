@@ -1,0 +1,623 @@
+namespace bloodstack_dbtools
+
+// bloodstack-dbtools: SQLite file snapshot / branch / backup tooling in
+// pure Blood Lang. No FFI and no dependencies.
+//
+// A snapshot, branch or backup is a directory under a root:
+//
+//     <root>/<name>/db.sqlite        copy of the database file
+//     <root>/<name>/db.sqlite-wal    copy of the WAL sidecar, when present
+//     <root>/<name>/db.sqlite-shm    copy of the SHM sidecar, when present
+//     <root>/<name>/manifest.txt     kind, parent, source, sizes, SHA-256
+//
+// Copy-on-write here is file copy: branching copies the snapshot's files
+// into a new directory, after which the branch and its parent evolve
+// independently. Nothing is shared, so deleting or corrupting one never
+// touches the other. The copy itself goes through std.sys.Fs.copy_file
+// (which may use a reflink / copy_file_range fast path where the host
+// offers one); checksums are computed by streaming the file through
+// SHA-256 in chunks, never by loading it whole.
+//
+// Consistency note: a file copy is only as consistent as the moment it
+// was taken. Checkpoint (PRAGMA wal_checkpoint(TRUNCATE)) and quiesce
+// writers before snapshotting a live database, or copy while no writer
+// is active. The -wal/-shm sidecars are copied alongside the main file
+// so a hot WAL is not silently dropped, and restore removes stale
+// sidecars at the target when the backup has none.
+//
+// Time is explicit: callers pass `now_ms` (any epoch), which keeps
+// manifests and retention deterministic and testable without a clock.
+
+pub struct Manifest {
+    pub kind: str
+    pub name: str
+    pub parent: str
+    pub source: str
+    pub created_ms: u64
+    pub db_size: u64
+    pub db_sha256: str
+    pub wal_present: bool
+    pub wal_size: u64
+    pub wal_sha256: str
+    pub shm_present: bool
+    pub shm_size: u64
+    pub shm_sha256: str
+}
+
+pub struct VerifyReport {
+    pub name: str
+    pub ok: bool
+    pub problems: Vec<str>
+}
+
+const SQLITE_HEADER: str = "SQLite format 3"
+const CHUNK: u64 = 65536
+
+// ---------- small helpers ----------
+
+priv fn join2(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if a.ends_with("/") { return "${a}${b}" }
+    "${a}/${b}"
+}
+
+priv fn escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 92 { out.push("\\\\") }
+        else if b == 9 { out.push("\\t") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else { out.push(s[i..i + 1]) }
+        i = i + 1
+    }
+    out
+}
+
+priv fn unescape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 92 && i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            if n == 116 { out.push("\t") }
+            else if n == 110 { out.push("\n") }
+            else if n == 114 { out.push("\r") }
+            else if n == 92 { out.push("\\") }
+            else { out.push(s[i + 1..i + 2]) }
+            i = i + 2
+        } else {
+            out.push(s[i..i + 1])
+            i = i + 1
+        }
+    }
+    out
+}
+
+priv fn num(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+// Names become directory names under the root, so they are restricted to
+// a safe alphabet: no separators, no dot-segments, no leading dot/dash.
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let first = name.byte(0)
+    if first == 46 || first == 45 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 46 || b == 45 || b == 95
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// ---------- SHA-256 ----------
+
+pub fn sha256_hex(data: Vec<u8>) -> str {
+    hex_of(std.crypto.sha256(data))
+}
+
+pub fn sha256_hex_str(s: str) -> str {
+    sha256_hex(std.bytes.of_str(s))
+}
+
+priv fn hex_of(digest: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    for b in digest {
+        buf.push_byte(digits.byte((b >> 4).to_u64()))
+        buf.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    buf.to_str() ?? ""
+}
+
+// Stream a file through SHA-256 in 64 KiB chunks.
+pub fn file_sha256(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let fd_r: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open(path, .Read)?)
+    } catch { _ => .Err("cannot open ${path}") }
+    let fd = match fd_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let h = std.crypto.Sha256.new()
+    let failed = false
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let n: u64 = try { std.sys.Fs.read_some(fd, mut buf)? } catch { _ => { failed = true; 0 } }
+        if failed || n == 0 { break }
+        h.update(buf.view_of())
+        if n < CHUNK { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed { return .Err("cannot read ${path}") }
+    .Ok(hex_of(h.finish()))
+}
+
+priv fn file_size(path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.stat(path)?.len) } catch { _ => .Err("cannot stat ${path}") }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
+}
+
+// A SQLite database file starts with "SQLite format 3\0"; a zero-length
+// file is a valid empty database. Anything else is refused so a typo'd
+// path does not become a silently useless backup.
+pub fn is_sqlite_file(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let size = match file_size(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if size == 0 { return .Ok(true) }
+    if size < 16 { return .Ok(false) }
+    let fd_r: Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open(path, .Read)?)
+    } catch { _ => .Err("cannot open ${path}") }
+    let fd = match fd_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let head: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, 0, 16)? } catch { _ => Vec.new<u8>() }
+    std.sys.Fs.close_quiet(move fd)
+    if head.len() < 16 { return .Ok(false) }
+    let i: u64 = 0
+    loop {
+        if i >= 15 { break }
+        if head[i] != SQLITE_HEADER.byte(i) { return .Ok(false) }
+        i = i + 1
+    }
+    .Ok(head[15] == 0)
+}
+
+// ---------- manifest encode / decode ----------
+
+pub fn Manifest.encode(m: Manifest) -> str {
+    let out = "format=1\n"
+    out.push("kind=${escape(m.kind)}\n")
+    out.push("name=${escape(m.name)}\n")
+    out.push("parent=${escape(m.parent)}\n")
+    out.push("source=${escape(m.source)}\n")
+    out.push("created_ms=${m.created_ms}\n")
+    out.push("db_size=${m.db_size}\n")
+    out.push("db_sha256=${m.db_sha256}\n")
+    out.push("wal_present=${if m.wal_present { 1u64 } else { 0u64 }}\n")
+    out.push("wal_size=${m.wal_size}\n")
+    out.push("wal_sha256=${m.wal_sha256}\n")
+    out.push("shm_present=${if m.shm_present { 1u64 } else { 0u64 }}\n")
+    out.push("shm_size=${m.shm_size}\n")
+    out.push("shm_sha256=${m.shm_sha256}\n")
+    out
+}
+
+pub fn manifest_decode(text: str) -> Result<Manifest, str> {
+    let m = Manifest {
+        kind: "", name: "", parent: "", source: "", created_ms: 0,
+        db_size: 0, db_sha256: "",
+        wal_present: false, wal_size: 0, wal_sha256: "",
+        shm_present: false, shm_size: 0, shm_sha256: "",
+    }
+    let format_ok = false
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let eq: u64 = try { line.find("=")? } catch { _ => return .Err("bad manifest line: ${line}") }
+        let key = line[0..eq]
+        let value = unescape(line[eq + 1..line.len()])
+        if key == "format" { format_ok = value == "1" }
+        else if key == "kind" { m.kind = value }
+        else if key == "name" { m.name = value }
+        else if key == "parent" { m.parent = value }
+        else if key == "source" { m.source = value }
+        else if key == "created_ms" { m.created_ms = num(value) }
+        else if key == "db_size" { m.db_size = num(value) }
+        else if key == "db_sha256" { m.db_sha256 = value }
+        else if key == "wal_present" { m.wal_present = value == "1" }
+        else if key == "wal_size" { m.wal_size = num(value) }
+        else if key == "wal_sha256" { m.wal_sha256 = value }
+        else if key == "shm_present" { m.shm_present = value == "1" }
+        else if key == "shm_size" { m.shm_size = num(value) }
+        else if key == "shm_sha256" { m.shm_sha256 = value }
+    }
+    if !format_ok { return .Err("unsupported manifest format") }
+    if m.name.is_empty() || m.db_sha256.len() != 64 {
+        return .Err("manifest is missing name or db_sha256")
+    }
+    .Ok(m)
+}
+
+pub fn snapshot_dir(root: str, name: str) -> str {
+    join2(root, name)
+}
+
+pub fn read_manifest(root: str, name: str) -> Result<Manifest, str> needs { std.sys.Fs } {
+    if !valid_name(name) { return .Err("invalid name: ${name}") }
+    let path = join2(join2(root, name), "manifest.txt")
+    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err("no manifest for ${name} under ${root}") }
+    manifest_decode(text)
+}
+
+// ---------- create snapshot / branch / backup ----------
+
+priv fn copy_sidecar(src: str, dst: str) -> Result<(bool, u64, str), str> needs { std.sys.Fs } {
+    if !exists(src) { return .Ok((false, 0, "")) }
+    let copied: Result<u64, str> = try {
+        .Ok(std.sys.Fs.copy_file(src, dst)?)
+    } catch { _ => .Err("cannot copy ${src} to ${dst}") }
+    match copied {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    let size = match file_size(dst) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let sha = match file_sha256(dst) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok((true, size, sha))
+}
+
+priv fn create_like(
+    root: str, name: str, kind: str, parent: str, source_db: str, now_ms: u64,
+) -> Result<Manifest, str> needs { std.sys.Fs } {
+    if root.is_empty() { return .Err("root must not be empty") }
+    if !valid_name(name) { return .Err("invalid name: ${name}") }
+    if !exists(source_db) { return .Err("source does not exist: ${source_db}") }
+    let sqlite = match is_sqlite_file(source_db) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !sqlite { return .Err("source is not a SQLite database file: ${source_db}") }
+    let dir = join2(root, name)
+    if exists(dir) { return .Err("${kind} already exists: ${name}") }
+    let made: Result<bool, str> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Ok(true)
+    } catch { _ => .Err("cannot create directory ${dir}") }
+    match made {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    // From here on, any failure removes the partial directory so a
+    // half-written snapshot is never listed or restored.
+    let db_dst = join2(dir, "db.sqlite")
+    let result = create_files(dir, db_dst, name, kind, parent, source_db, now_ms)
+    match result {
+        .Ok(m) => .Ok(m),
+        .Err(e) => {
+            let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { _ => false }
+            .Err(e)
+        }
+    }
+}
+
+priv fn create_files(
+    dir: str, db_dst: str, name: str, kind: str, parent: str,
+    source_db: str, now_ms: u64,
+) -> Result<Manifest, str> needs { std.sys.Fs } {
+    let copied: Result<u64, str> = try {
+        .Ok(std.sys.Fs.copy_file(source_db, db_dst)?)
+    } catch { _ => .Err("cannot copy ${source_db} to ${db_dst}") }
+    match copied {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    let wal = match copy_sidecar("${source_db}-wal", "${db_dst}-wal") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let shm = match copy_sidecar("${source_db}-shm", "${db_dst}-shm") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let db_size = match file_size(db_dst) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let db_sha = match file_sha256(db_dst) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let m = Manifest {
+        kind: kind.clone(), name: name.clone(), parent: parent.clone(),
+        source: source_db.clone(), created_ms: now_ms,
+        db_size: db_size, db_sha256: db_sha,
+        wal_present: wal.0, wal_size: wal.1, wal_sha256: wal.2,
+        shm_present: shm.0, shm_size: shm.1, shm_sha256: shm.2,
+    }
+    let written: Result<bool, str> = try {
+        std.sys.Fs.write_atomic(join2(dir, "manifest.txt"), std.bytes.of_str(m.encode()))?
+        .Ok(true)
+    } catch { _ => .Err("cannot write manifest in ${dir}") }
+    match written {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    .Ok(m)
+}
+
+pub fn snapshot_create(
+    root: str, name: str, source_db: str, now_ms: u64,
+) -> Result<Manifest, str> needs { std.sys.Fs } {
+    create_like(root, name, "snapshot", "", source_db, now_ms)
+}
+
+pub fn backup_create(
+    root: str, name: str, source_db: str, now_ms: u64,
+) -> Result<Manifest, str> needs { std.sys.Fs } {
+    create_like(root, name, "backup", "", source_db, now_ms)
+}
+
+// Branch from an existing snapshot/branch/backup: the parent is verified
+// against its manifest first, then its files are copied into the new
+// branch directory. Afterwards the two are fully independent.
+pub fn branch_create(
+    root: str, name: str, parent_name: str, now_ms: u64,
+) -> Result<Manifest, str> needs { std.sys.Fs } {
+    let report = match verify(root, parent_name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !report.ok {
+        return .Err("parent ${parent_name} failed verification: ${std.text.join(report.problems, "; ")}")
+    }
+    let parent_db = join2(join2(root, parent_name), "db.sqlite")
+    create_like(root, name, "branch", parent_name, parent_db, now_ms)
+}
+
+// ---------- verify / list / delete / prune ----------
+
+priv fn check_file(
+    move problems: Vec<str>, label: str, path: str,
+    present: bool, want_size: u64, want_sha: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out = problems
+    if !present {
+        if exists(path) { out.push("${label}: unexpected file present: ${path}") }
+        return out
+    }
+    if !exists(path) {
+        out.push("${label}: missing file: ${path}")
+        return out
+    }
+    let size = match file_size(path) {
+        .Ok(v) => v,
+        .Err(e) => { out.push("${label}: ${e}"); return out },
+    }
+    if size != want_size {
+        out.push("${label}: size ${size} != manifest ${want_size}")
+    }
+    let sha = match file_sha256(path) {
+        .Ok(v) => v,
+        .Err(e) => { out.push("${label}: ${e}"); return out },
+    }
+    if sha != want_sha {
+        out.push("${label}: sha256 ${sha} != manifest ${want_sha}")
+    }
+    out
+}
+
+pub fn verify(root: str, name: str) -> Result<VerifyReport, str> needs { std.sys.Fs } {
+    let m = match read_manifest(root, name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let db = join2(join2(root, name), "db.sqlite")
+    let problems = Vec.new<str>()
+    let problems = check_file(move problems, "db", db, true, m.db_size, m.db_sha256)
+    let problems = check_file(move problems, "wal", "${db}-wal", m.wal_present, m.wal_size, m.wal_sha256)
+    let problems = check_file(move problems, "shm", "${db}-shm", m.shm_present, m.shm_size, m.shm_sha256)
+    .Ok(VerifyReport { name: name.clone(), ok: problems.is_empty(), problems: problems })
+}
+
+pub fn list_snapshots(root: str) -> Result<Vec<Manifest>, str> needs { std.sys.Fs } {
+    if !exists(root) { return .Ok(Vec.new<Manifest>()) }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(root)?
+    } catch { _ => return .Err("cannot list ${root}") }
+    let out = Vec.new<Manifest>()
+    for entry in entries {
+        if entry.kind != .Dir { continue }
+        if !valid_name(entry.name) { continue }
+        match read_manifest(root, entry.name) {
+            .Ok(m) => out.push(m),
+            .Err(_) => {},
+        }
+    }
+    // Fs.list is sorted by name on the host layer; sort again so the
+    // order is guaranteed on every layer.
+    let i: u64 = 1
+    loop {
+        if i >= out.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if out[j - 1].name <= out[j].name { break }
+            let tmp = out[j - 1].clone()
+            out[j - 1] = out[j].clone()
+            out[j] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+pub fn snapshot_delete(root: str, name: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !valid_name(name) { return .Err("invalid name: ${name}") }
+    let dir = join2(root, name)
+    if !exists(dir) { return .Ok(false) }
+    // Refuse to delete a directory that is not one of ours.
+    match read_manifest(root, name) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        .Ok(true)
+    } catch { _ => .Err("cannot delete ${dir}") }
+}
+
+// Retention: keep the newest `keep` entries of `kind` ("" = all kinds)
+// by created_ms (ties broken by name), delete the rest. Returns the
+// deleted names, oldest first.
+pub fn prune(
+    root: str, kind: str, keep: u64,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let all = match list_snapshots(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let picked = Vec.new<Manifest>()
+    for m in all {
+        if kind.is_empty() || m.kind == kind { picked.push(m.clone()) }
+    }
+    // Insertion sort oldest first.
+    let i: u64 = 1
+    loop {
+        if i >= picked.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            let a = picked[j - 1].clone()
+            let b = picked[j].clone()
+            let swap = a.created_ms > b.created_ms
+                || (a.created_ms == b.created_ms && a.name > b.name)
+            if !swap { break }
+            picked[j - 1] = b.clone()
+            picked[j] = a.clone()
+            j = j - 1
+        }
+        i = i + 1
+    }
+    let deleted = Vec.new<str>()
+    if picked.len() <= keep { return .Ok(deleted) }
+    let excess = picked.len() - keep
+    let k: u64 = 0
+    loop {
+        if k >= excess { break }
+        match snapshot_delete(root, picked[k].name) {
+            .Ok(_) => deleted.push(picked[k].name.clone()),
+            .Err(e) => return .Err(e),
+        }
+        k = k + 1
+    }
+    .Ok(deleted)
+}
+
+// ---------- restore ----------
+
+// Restore a snapshot/branch/backup onto `target_db`. The stored files
+// are verified against the manifest before anything is touched, an
+// existing target is only replaced when `overwrite` is true, stale
+// -wal/-shm sidecars at the target are removed when the backup has
+// none, and the restored file is re-hashed afterwards.
+pub fn restore(
+    root: str, name: str, target_db: str, overwrite: bool,
+) -> Result<Manifest, str> needs { std.sys.Fs } {
+    if target_db.is_empty() { return .Err("target must not be empty") }
+    let m = match read_manifest(root, name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let report = match verify(root, name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !report.ok {
+        return .Err("${name} failed verification, not restoring: ${std.text.join(report.problems, "; ")}")
+    }
+    if exists(target_db) && !overwrite {
+        return .Err("target already exists (pass overwrite=true): ${target_db}")
+    }
+    let src_db = join2(join2(root, name), "db.sqlite")
+    // Ensure the target's parent directory exists.
+    let parent: str = try { std.path.parent(target_db)? } catch { _ => "" }
+    if !parent.is_empty() && !exists(parent) {
+        let made: Result<bool, str> = try {
+            std.sys.Fs.make_dir_all(parent)?
+            .Ok(true)
+        } catch { _ => .Err("cannot create directory ${parent}") }
+        match made {
+            .Err(e) => return .Err(e),
+            .Ok(_) => {},
+        }
+    }
+    let copied: Result<u64, str> = try {
+        .Ok(std.sys.Fs.copy_file(src_db, target_db)?)
+    } catch { _ => .Err("cannot copy ${src_db} to ${target_db}") }
+    match copied {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    let wal_r = restore_sidecar("${src_db}-wal", "${target_db}-wal", m.wal_present)
+    match wal_r {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    let shm_r = restore_sidecar("${src_db}-shm", "${target_db}-shm", m.shm_present)
+    match shm_r {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {},
+    }
+    let sha = match file_sha256(target_db) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if sha != m.db_sha256 {
+        return .Err("restored file checksum mismatch: ${sha} != ${m.db_sha256}")
+    }
+    .Ok(m)
+}
+
+priv fn restore_sidecar(
+    src: str, dst: str, present: bool,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if present {
+        try {
+            let _ = std.sys.Fs.copy_file(src, dst)?
+            .Ok(true)
+        } catch { _ => .Err("cannot copy ${src} to ${dst}") }
+    } else if exists(dst) {
+        // A stale WAL next to a restored database would be replayed by
+        // SQLite on open and corrupt the restore; remove it.
+        try {
+            std.sys.Fs.remove(dst)?
+            .Ok(true)
+        } catch { _ => .Err("cannot remove stale sidecar ${dst}") }
+    } else {
+        .Ok(true)
+    }
+}

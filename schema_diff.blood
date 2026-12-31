@@ -1,0 +1,320 @@
+namespace bloodstack_dbtools
+
+// Diff of two SQLite schema dumps (the text of `.schema` /
+// `SELECT sql FROM sqlite_master`). Statements are split on top-level
+// semicolons (quotes respected), whitespace-normalized, and keyed by
+// object kind + name, so reformatting a dump does not produce a diff.
+// Changed tables also report added/removed column names.
+//
+// This is a textual diff, not a migration generator: it tells you what
+// changed between two dumps, it does not emit ALTER statements.
+
+pub struct SchemaObject {
+    pub kind: str
+    pub name: str
+    pub sql: str
+    pub columns: Vec<str>
+}
+
+pub struct SchemaChange {
+    pub kind: str
+    pub name: str
+    pub before: str
+    pub after: str
+    pub added_columns: Vec<str>
+    pub removed_columns: Vec<str>
+}
+
+pub struct SchemaDiff {
+    pub added: Vec<SchemaObject>
+    pub removed: Vec<SchemaObject>
+    pub changed: Vec<SchemaChange>
+}
+
+pub fn SchemaDiff.is_empty(d: SchemaDiff) -> bool {
+    d.added.is_empty() && d.removed.is_empty() && d.changed.is_empty()
+}
+
+// Split a dump into statements on semicolons outside quotes.
+priv fn split_statements(dump: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    let quote: u8 = 0
+    loop {
+        if i >= dump.len() { break }
+        let b = dump.byte(i)
+        if quote != 0 {
+            if b == quote {
+                // '' is an escaped quote inside a string literal.
+                if quote == 39 && i + 1 < dump.len() && dump.byte(i + 1) == 39 {
+                    i = i + 2
+                    continue
+                }
+                quote = 0
+            }
+        } else if b == 39 || b == 34 || b == 96 {
+            quote = b
+        } else if b == 59 {
+            let stmt = dump[start..i].trim()
+            if !stmt.is_empty() { out.push(stmt) }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let tail = dump[start..dump.len()].trim()
+    if !tail.is_empty() { out.push(tail) }
+    out
+}
+
+priv fn normalize_sql(sql: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let pending_space = false
+    let quote: u8 = 0
+    loop {
+        if i >= sql.len() { break }
+        let b = sql.byte(i)
+        if quote != 0 {
+            out.push(sql[i..i + 1])
+            if b == quote { quote = 0 }
+            i = i + 1
+            continue
+        }
+        if b == 39 || b == 34 || b == 96 {
+            if pending_space && !out.is_empty() { out.push(" ") }
+            pending_space = false
+            quote = b
+            out.push(sql[i..i + 1])
+        } else if b == 32 || b == 9 || b == 10 || b == 13 {
+            pending_space = true
+        } else {
+            if pending_space && !out.is_empty() { out.push(" ") }
+            pending_space = false
+            out.push(sql[i..i + 1])
+        }
+        i = i + 1
+    }
+    out.trim()
+}
+
+priv fn upper(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 { buf.push_byte(b - 32) }
+        else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+priv fn clean_name(token: str) -> str {
+    let name = "${token.trim()}"
+    // schema.name -> name
+    let dot: i64 = -1
+    let i: u64 = 0
+    let quote: u8 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 34 || b == 96 || b == 91 {
+            quote = if b == 91 { 93 } else { b }
+        } else if b == 46 {
+            dot = i.to_i64()
+        }
+        i = i + 1
+    }
+    if dot >= 0 { name = "${name[(dot + 1).to_u64()..name.len()]}" }
+    if name.len() >= 2 {
+        let first = name.byte(0)
+        let last = name.byte(name.len() - 1)
+        if (first == 34 && last == 34) || (first == 96 && last == 96)
+            || (first == 91 && last == 93) {
+            name = "${name[1..name.len() - 1]}"
+        }
+    }
+    name.clone()
+}
+
+// Column names of a CREATE TABLE body: first token of each top-level
+// comma-separated definition, skipping table constraints.
+priv fn table_columns(sql: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let open: u64 = try { sql.find("(")? } catch { _ => return out }
+    let close = sql.len()
+    loop {
+        if close == 0 { break }
+        if sql.byte(close - 1) == 41 { break }
+        close = close - 1
+    }
+    if close <= open + 1 { return out }
+    let body = sql[open + 1..close - 1]
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    let depth: u64 = 0
+    let quote: u8 = 0
+    loop {
+        if i >= body.len() { break }
+        let b = body.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 39 || b == 34 || b == 96 {
+            quote = b
+        } else if b == 40 {
+            depth = depth + 1
+        } else if b == 41 {
+            if depth > 0 { depth = depth - 1 }
+        } else if b == 44 && depth == 0 {
+            parts.push(body[start..i].trim())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let tail = body[start..body.len()].trim()
+    if !tail.is_empty() { parts.push(tail) }
+    for part in parts {
+        if part.is_empty() { continue }
+        let tokens = part.split(" ")
+        let first = clean_name(tokens[0])
+        let kw = upper(first)
+        if kw == "PRIMARY" || kw == "FOREIGN" || kw == "UNIQUE"
+            || kw == "CHECK" || kw == "CONSTRAINT" || kw == "KEY" {
+            continue
+        }
+        // "name(" with no space before a type/constraint parenthesis.
+        let paren: u64 = try { first.find("(")? } catch { _ => first.len() }
+        out.push(first[0..paren].clone())
+    }
+    out
+}
+
+priv fn parse_object(stmt: str) -> Option<SchemaObject> {
+    let sql = normalize_sql(stmt)
+    let tokens = sql.split(" ")
+    if tokens.len() < 3 { return .None }
+    if upper(tokens[0]) != "CREATE" { return .None }
+    let i: u64 = 1
+    loop {
+        if i >= tokens.len() { return .None }
+        let kw = upper(tokens[i])
+        if kw == "TEMP" || kw == "TEMPORARY" || kw == "UNIQUE" || kw == "VIRTUAL" {
+            i = i + 1
+            continue
+        }
+        break
+    }
+    if i + 1 >= tokens.len() { return .None }
+    let kind = upper(tokens[i])
+    if kind != "TABLE" && kind != "INDEX" && kind != "VIEW" && kind != "TRIGGER" {
+        return .None
+    }
+    i = i + 1
+    if i + 2 < tokens.len()
+        && upper(tokens[i]) == "IF" && upper(tokens[i + 1]) == "NOT"
+        && upper(tokens[i + 2]) == "EXISTS" {
+        i = i + 3
+    }
+    if i >= tokens.len() { return .None }
+    // The name token may carry the opening paren: users(id ...
+    let raw = tokens[i]
+    let paren: u64 = try { raw.find("(")? } catch { _ => raw.len() }
+    let name = clean_name(raw[0..paren])
+    if name.is_empty() { return .None }
+    // sqlite_sequence and friends are internal bookkeeping.
+    if name.starts_with("sqlite_") { return .None }
+    let columns = if kind == "TABLE" { table_columns(sql) } else { Vec.new<str>() }
+    .Some(SchemaObject { kind: kind, name: name, sql: sql, columns: columns })
+}
+
+pub fn parse_schema(dump: str) -> Vec<SchemaObject> {
+    let out = Vec.new<SchemaObject>()
+    for stmt in split_statements(dump) {
+        match parse_object(stmt) {
+            .Some(obj) => out.push(obj),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn find_object(objects: Vec<SchemaObject>, kind: str, name: str) -> Option<SchemaObject> {
+    for obj in objects {
+        if obj.kind == kind && obj.name == name { return .Some(obj.clone()) }
+    }
+    .None
+}
+
+priv fn column_diff(before: Vec<str>, after: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let added = Vec.new<str>()
+    let removed = Vec.new<str>()
+    for col in after {
+        if !before.contains(col) { added.push(col.clone()) }
+    }
+    for col in before {
+        if !after.contains(col) { removed.push(col.clone()) }
+    }
+    (added, removed)
+}
+
+pub fn diff_schema(before_dump: str, after_dump: str) -> SchemaDiff {
+    let before = parse_schema(before_dump)
+    let after = parse_schema(after_dump)
+    let added = Vec.new<SchemaObject>()
+    let removed = Vec.new<SchemaObject>()
+    let changed = Vec.new<SchemaChange>()
+    for obj in after {
+        match find_object(before, obj.kind, obj.name) {
+            .None => added.push(obj.clone()),
+            .Some(old) => {
+                if normalize_sql(old.sql) != normalize_sql(obj.sql) {
+                    let cols = column_diff(old.columns, obj.columns)
+                    changed.push(SchemaChange {
+                        kind: obj.kind.clone(), name: obj.name.clone(),
+                        before: old.sql.clone(), after: obj.sql.clone(),
+                        added_columns: cols.0, removed_columns: cols.1,
+                    })
+                }
+            }
+        }
+    }
+    for obj in before {
+        match find_object(after, obj.kind, obj.name) {
+            .None => removed.push(obj.clone()),
+            .Some(_) => {},
+        }
+    }
+    SchemaDiff { added: added, removed: removed, changed: changed }
+}
+
+// Human-readable rendering: + added, - removed, ~ changed (with
+// column deltas for tables). Empty diff renders as "(no schema changes)".
+pub fn render_diff(diff: SchemaDiff) -> str {
+    if diff.is_empty() { return "(no schema changes)\n" }
+    let out = ""
+    for obj in diff.added {
+        out.push("+ ${obj.kind} ${obj.name}\n")
+    }
+    for obj in diff.removed {
+        out.push("- ${obj.kind} ${obj.name}\n")
+    }
+    for change in diff.changed {
+        out.push("~ ${change.kind} ${change.name}\n")
+        for col in change.added_columns {
+            out.push("  + column ${col}\n")
+        }
+        for col in change.removed_columns {
+            out.push("  - column ${col}\n")
+        }
+        if change.added_columns.is_empty() && change.removed_columns.is_empty() {
+            out.push("  before: ${change.before}\n")
+            out.push("  after:  ${change.after}\n")
+        }
+    }
+    out
+}
