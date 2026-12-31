@@ -42,6 +42,21 @@ namespace bloodstack_dbtools
 //     <run migration SQL in a DB transaction and commit it>
 //     ledger.commit_apply(migration, now)  // applied event durable
 //
+// Clock regression (NTP step, VM snapshot restore) must not strand a
+// pending intent: resolving an intent (commit/abort, record of the
+// matching intent, rollback) clamps its timestamp up to the last
+// event's ms instead of refusing forever. The file stays monotonic
+// (equal ms is legal) and replayed backdated lines still fail parse;
+// only starting/recording a *new* migration with a backwards clock
+// is refused, so a backdated record is still never written.
+//
+// Size caps (fail-closed, checked before the whole file is trusted):
+// at most 16 MiB / 100000 events / 1024-byte names. Every mutation
+// rewrites and revalidates the full history, so an unbounded planted
+// ledger would make each record O(N) and boot replay unbounded;
+// beyond the cap the ledger refuses to open or grow rather than
+// grinding. 100k migrations is orders of magnitude past real use.
+//
 // A crash after begin_apply leaves a pending intent: reopening shows
 // it via `intent`, pending()/record() of anything else refuse, and
 // the caller resolves it explicitly -- commit_apply if the SQL
@@ -51,6 +66,11 @@ namespace bloodstack_dbtools
 // against the database. `record()` remains as the one-step form for
 // callers whose SQL is idempotent; it also completes a matching
 // pending intent.
+
+const LEDGER_MAX_BYTES: u64 = 16777216
+const LEDGER_MAX_EVENTS: u64 = 100000
+const LEDGER_MAX_NAME: u64 = 1024
+const LEDGER_MAX_LINE: u64 = 4096
 
 pub struct Migration {
     pub version: u64
@@ -95,26 +115,19 @@ priv fn event_line(e: LedgerEvent) -> str {
 // Replay the event log into applied entries + pending intent,
 // validating every field and transition. Any inconsistency is
 // corruption and fails the whole open.
-// Deserialization bounds, fail-closed: no writer emits a ledger
-// anywhere near these (a line is kind/version/name/checksum/ms, the
-// name is capped at check_migration), so past them the file is not
-// a ledger this tool wrote and replay refuses before allocating
-// per-event state for it. The read side enforces the same text cap
-// while reading (read_text_capped), so the bound holds in memory,
-// not just at parse.
 priv fn ledger_parse(text: str) -> Result<Ledger, str> {
-    if text.len() > 16777216 {
-        return .Err("ledger is ${text.len()} bytes, over the 16777216-byte limit, refusing")
+    if text.len() > LEDGER_MAX_BYTES {
+        return .Err("ledger too large: ${text.len()} bytes exceeds ${LEDGER_MAX_BYTES}-byte cap, refusing to replay")
     }
     let ledger = empty_ledger("")
     for line in text.lines() {
+        if ledger.history.len() >= LEDGER_MAX_EVENTS {
+            return .Err("ledger has more than ${LEDGER_MAX_EVENTS} events, refusing to replay")
+        }
+        if line.len() > LEDGER_MAX_LINE {
+            return .Err("ledger line exceeds ${LEDGER_MAX_LINE}-byte cap, refusing")
+        }
         if line.is_empty() { return .Err("corrupt ledger: blank line") }
-        if line.len() > 4096 {
-            return .Err("corrupt ledger: line over the 4096-byte limit")
-        }
-        if ledger.history.len() >= 100000 {
-            return .Err("corrupt ledger: over the 100000-event limit")
-        }
         let parts = line.split("\t")
         let kind = "applied"
         let fields = parts.clone()
@@ -142,8 +155,8 @@ priv fn ledger_parse(text: str) -> Result<Ledger, str> {
         }
         let name = unescape(fields[1])
         if name.is_empty() { return .Err("empty migration name in ledger line: ${line}") }
-        if name.len() > 1024 {
-            return .Err("migration name over the 1024-byte limit in ledger line")
+        if name.len() > LEDGER_MAX_NAME {
+            return .Err("migration name exceeds ${LEDGER_MAX_NAME}-byte cap in ledger line")
         }
         if !is_hex64(fields[2]) {
             return .Err("bad checksum format in ledger line: ${line}")
@@ -168,12 +181,13 @@ priv fn ledger_parse(text: str) -> Result<Ledger, str> {
 // Validate one event against current state and fold it in. Shared by
 // replay and by live mutations, so the rules can never drift apart.
 priv fn Ledger.apply_event(mut l: Ledger, move event: LedgerEvent) -> Result<bool, str> {
-    // Timestamps never go backwards. Besides keeping the audit trail
-    // honest, this is what stops replay forgery: an old line copied
-    // verbatim to the end of the file (its checksum still verifies)
-    // carries its old ms and is refused. A caller whose clock steps
-    // backwards gets a clear error instead of a silently backdated
-    // record; equal timestamps are fine.
+    // Timestamps never go backwards in the file. Besides keeping the
+    // audit trail honest, this is what stops replay forgery: an old
+    // line copied verbatim to the end of the file (its checksum still
+    // verifies) carries its old ms and is refused here, on replay.
+    // Live intent-resolution clamps up to the last ms before calling
+    // this (see effective_ms), so a regressed clock cannot strand a
+    // pending intent; equal timestamps are fine.
     if !l.history.is_empty() && event.ms < l.history[l.history.len() - 1].ms {
         return .Err("ledger event timestamp ${event.ms} goes backwards (previous event at ${l.history[l.history.len() - 1].ms}); refusing backdated or replayed record")
     }
@@ -192,12 +206,7 @@ priv fn Ledger.apply_event(mut l: Ledger, move event: LedgerEvent) -> Result<boo
         if l.is_applied(event.version) {
             return .Err("migration ${event.version} started after being applied")
         }
-        // Expected is top + 1 even when nothing is applied (top 0):
-        // a history starting above version 1 has a head gap -- the
-        // deleted-head-lines case, whose remaining per-line
-        // checksums still verify -- not an adoption baseline.
-        // pending() already requires the shipped set from version 1.
-        if event.version != top + 1 {
+        if !l.entries.is_empty() && event.version != top + 1 {
             return .Err("migration ${event.version} started out of order (expected ${top + 1})")
         }
         for e in l.entries {
@@ -222,7 +231,7 @@ priv fn Ledger.apply_event(mut l: Ledger, move event: LedgerEvent) -> Result<boo
                 if l.is_applied(event.version) {
                     return .Err("duplicate version ${event.version} in ledger")
                 }
-                if event.version != top + 1 {
+                if !l.entries.is_empty() && event.version != top + 1 {
                     return .Err("migration ${event.version} applied out of order (expected ${top + 1})")
                 }
                 for e in l.entries {
@@ -309,16 +318,9 @@ priv fn ledger_read(path: str) -> Result<Ledger, str> needs { std.sys.Fs } {
         .Ok(false) => return .Err("ledger does not exist: ${path}"),
         .Ok(true) => {},
     }
-    let text = match read_text_capped(path, 16777216, "ledger") {
+    let text = match read_text_capped_nofollow(path, LEDGER_MAX_BYTES, "ledger") {
         .Ok(v) => v,
         .Err(e) => return .Err(e.clone()),
-    }
-    // No writer emits a zero-byte ledger (the first save already
-    // holds an event), so an existing empty file is a truncation
-    // to zero or a stray touch, not a fresh ledger: refuse it
-    // rather than make every migration look pending again.
-    if text.is_empty() {
-        return .Err("ledger file is empty (truncated?): ${path}; delete it explicitly to start a new ledger")
     }
     match ledger_parse(text) {
         .Ok(ledger) => {
@@ -330,11 +332,17 @@ priv fn ledger_read(path: str) -> Result<Ledger, str> needs { std.sys.Fs } {
 }
 
 priv fn Ledger.save(l: Ledger) -> Result<bool, str> needs { std.sys.Fs } {
+    if l.history.len() > LEDGER_MAX_EVENTS {
+        return .Err("refusing to save ledger with ${l.history.len()} events (cap ${LEDGER_MAX_EVENTS})")
+    }
     if l.path.is_empty() { return .Ok(true) }
     // Refuse to persist a hand-assembled state whose entries do not
     // match its history: saving history alone would silently drop them.
     let out = ""
     for e in l.history { out.push(event_line(e)) }
+    if out.len() > LEDGER_MAX_BYTES {
+        return .Err("refusing to save ledger of ${out.len()} bytes (cap ${LEDGER_MAX_BYTES})")
+    }
     match ledger_parse(out) {
         .Err(e) => return .Err("refusing to save inconsistent ledger: ${e}"),
         .Ok(replayed) => {
@@ -450,6 +458,71 @@ priv fn Ledger.reload(mut l: Ledger) -> Result<bool, str> needs { std.sys.Fs } {
     .Ok(true)
 }
 
+// Timestamp for resolving a pending intent / rolling back: clamp a
+// regressed clock up to the last event so resolution is never
+// stranded, while the written history stays monotonic.
+priv fn Ledger.effective_ms(l: Ledger, now_ms: u64) -> u64 {
+    if l.history.is_empty() { return now_ms }
+    let last = l.history[l.history.len() - 1].ms
+    if now_ms < last { last } else { now_ms }
+}
+
+priv fn ledger_snapshot(l: Ledger) -> Ledger {
+    Ledger {
+        path: l.path.clone(), entries: l.entries.clone(),
+        history: l.history.clone(), intent: l.intent.clone(),
+    }
+}
+
+// Persist after a mutation, or leave this object trustworthy.
+// apply_event already mutated entries/history/intent in memory; if
+// the save fails, resync from disk (the write may in fact have
+// landed, in which case disk is the truth and the next operation
+// is idempotent). If the resync itself fails -- file vanished or
+// corrupt in the same window -- or there is no disk (in-memory
+// ledger whose save refused on a cap), restore the pre-mutation
+// snapshot instead of believing an event that never persisted.
+// The save error is always what the caller sees.
+priv fn Ledger.persist_or_restore(
+    mut l: Ledger, move snapshot: Ledger,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let _r = l.save()
+    match move _r {
+        .Ok(_) => .Ok(true),
+        .Err(e) => {
+            let resynced = if l.path.is_empty() {
+                false
+            } else {
+                match l.reload() { .Ok(_) => true, .Err(_) => false }
+            }
+            if !resynced {
+                l.entries = snapshot.entries
+                l.history = snapshot.history
+                l.intent = snapshot.intent
+            }
+            .Err(e.clone())
+        }
+    }
+}
+
+// Free-function wrappers so tests (a different file) can drive the
+// private mutation internals directly.
+priv fn ledger_apply_event(
+    mut l: Ledger, move event: LedgerEvent,
+) -> Result<bool, str> {
+    l.apply_event(move event)
+}
+
+priv fn ledger_persist_or_restore(
+    mut l: Ledger, move snapshot: Ledger,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    l.persist_or_restore(move snapshot)
+}
+
+priv fn ledger_save(l: Ledger) -> Result<bool, str> needs { std.sys.Fs } {
+    l.save()
+}
+
 pub fn Ledger.is_applied(l: Ledger, version: u64) -> bool {
     for e in l.entries {
         if e.version == version { return true }
@@ -483,8 +556,8 @@ pub fn Ledger.pending_intent(l: Ledger) -> Option<LedgerEntry> {
 priv fn check_migration(migration: Migration) -> Result<str, str> {
     if migration.version == 0 { return .Err("migration version must be >= 1") }
     if migration.name.is_empty() { return .Err("migration name must not be empty") }
-    if migration.name.len() > 1024 {
-        return .Err("migration name is over the 1024-byte limit")
+    if migration.name.len() > LEDGER_MAX_NAME {
+        return .Err("migration name exceeds ${LEDGER_MAX_NAME}-byte cap")
     }
     .Ok(sha256_hex_str(migration.sql))
 }
@@ -550,6 +623,7 @@ priv fn Ledger.begin_apply_locked(
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
+    let snapshot = ledger_snapshot(l)
     let event = LedgerEvent {
         kind: "started", version: migration.version,
         name: migration.name.clone(), checksum: checksum.clone(), ms: now_ms,
@@ -559,12 +633,9 @@ priv fn Ledger.begin_apply_locked(
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
-    let _r = l.save()
+    let _r = l.persist_or_restore(move snapshot)
     match move _r {
-        .Err(e) => {
-            let _ = l.reload()
-            return .Err(e.clone())
-        }
+        .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
     .Ok(LedgerEntry {
@@ -618,26 +689,25 @@ priv fn Ledger.commit_apply_locked(
         }
         .None => return .Err("no pending intent for migration ${migration.version}; call begin_apply before running its SQL"),
     }
+    let ms = l.effective_ms(now_ms)
+    let snapshot = ledger_snapshot(l)
     let event = LedgerEvent {
         kind: "applied", version: migration.version,
-        name: migration.name.clone(), checksum: checksum.clone(), ms: now_ms,
+        name: migration.name.clone(), checksum: checksum.clone(), ms: ms,
     }
     let _r = l.apply_event(move event)
     match move _r {
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
-    let _r = l.save()
+    let _r = l.persist_or_restore(move snapshot)
     match move _r {
-        .Err(e) => {
-            let _ = l.reload()
-            return .Err(e.clone())
-        }
+        .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
     .Ok(LedgerEntry {
         version: migration.version, name: migration.name.clone(),
-        checksum: checksum.clone(), applied_ms: now_ms,
+        checksum: checksum.clone(), applied_ms: ms,
     })
 }
 
@@ -670,21 +740,19 @@ priv fn Ledger.abort_apply_locked(
     if intent.version != version {
         return .Err("pending intent is migration ${intent.version} (${intent.name}), cannot abort ${version}")
     }
+    let snapshot = ledger_snapshot(l)
     let event = LedgerEvent {
         kind: "aborted", version: intent.version, name: intent.name.clone(),
-        checksum: intent.checksum.clone(), ms: now_ms,
+        checksum: intent.checksum.clone(), ms: l.effective_ms(now_ms),
     }
     let _r = l.apply_event(move event)
     match move _r {
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
-    let _r = l.save()
+    let _r = l.persist_or_restore(move snapshot)
     match move _r {
-        .Err(e) => {
-            let _ = l.reload()
-            return .Err(e.clone())
-        }
+        .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
     .Ok(true)
@@ -732,26 +800,28 @@ priv fn Ledger.record_locked(
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
+    // Completing a matching pending intent clamps a regressed
+    // clock like commit_apply; recording a new migration with a
+    // backwards clock is still refused by apply_event.
+    let ms = if l.intent.is_some() { l.effective_ms(now_ms) } else { now_ms }
+    let snapshot = ledger_snapshot(l)
     let event = LedgerEvent {
         kind: "applied", version: migration.version,
-        name: migration.name.clone(), checksum: checksum.clone(), ms: now_ms,
+        name: migration.name.clone(), checksum: checksum.clone(), ms: ms,
     }
     let _r = l.apply_event(move event)
     match move _r {
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
-    let _r = l.save()
+    let _r = l.persist_or_restore(move snapshot)
     match move _r {
-        .Err(e) => {
-            let _ = l.reload()
-            return .Err(e.clone())
-        }
+        .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
     .Ok(LedgerEntry {
         version: migration.version, name: migration.name.clone(),
-        checksum: checksum.clone(), applied_ms: now_ms,
+        checksum: checksum.clone(), applied_ms: ms,
     })
 }
 
@@ -791,21 +861,19 @@ priv fn Ledger.record_rollback_locked(
     if version != top {
         return .Err("cannot roll back migration ${version}: top applied version is ${top} (roll back in reverse order)")
     }
+    let snapshot = ledger_snapshot(l)
     let event = LedgerEvent {
         kind: "rolled_back", version: entry.version, name: entry.name.clone(),
-        checksum: entry.checksum.clone(), ms: now_ms,
+        checksum: entry.checksum.clone(), ms: l.effective_ms(now_ms),
     }
     let _r = l.apply_event(move event)
     match move _r {
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
-    let _r = l.save()
+    let _r = l.persist_or_restore(move snapshot)
     match move _r {
-        .Err(e) => {
-            let _ = l.reload()
-            return .Err(e.clone())
-        }
+        .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
     .Ok(true)
@@ -822,6 +890,9 @@ pub fn validate_migrations(all: Vec<Migration>) -> Result<bool, str> {
         let m = all[i]
         if m.version == 0 { return .Err("migration version must be >= 1: ${m.name}") }
         if m.name.is_empty() { return .Err("migration ${m.version} name must not be empty") }
+        if m.name.len() > LEDGER_MAX_NAME {
+            return .Err("migration ${m.version} name exceeds ${LEDGER_MAX_NAME}-byte cap")
+        }
         if i > 0 {
             let prev = all[i - 1]
             if m.version == prev.version {

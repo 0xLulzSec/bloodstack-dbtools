@@ -116,27 +116,30 @@ priv fn render_json(result: CliResult) -> str {
 }
 
 priv fn json_escape(s: str) -> str {
-    let out = ""
+    // Bytes accumulator: slicing one byte at a time splits a multi-byte
+    // UTF-8 scalar and panics.
+    let out = std.bytes.Bytes.new()
     let digits = "0123456789abcdef"
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
-        if b == 34 { out.push("\\\"") }
-        else if b == 92 { out.push("\\\\") }
-        else if b == 10 { out.push("\\n") }
-        else if b == 13 { out.push("\\r") }
-        else if b == 9 { out.push("\\t") }
+        if b == 34 { out.push_byte(92); out.push_byte(34) }
+        else if b == 92 { out.push_byte(92); out.push_byte(92) }
+        else if b == 10 { out.push_byte(92); out.push_byte(110) }
+        else if b == 13 { out.push_byte(92); out.push_byte(114) }
+        else if b == 9 { out.push_byte(92); out.push_byte(116) }
         else if b < 32 {
-            out.push("\\u00")
-            out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
-            out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+            out.push_byte(92); out.push_byte(117)
+            out.push_byte(48); out.push_byte(48)
+            out.push_byte(digits.byte((b >> 4).to_u64()))
+            out.push_byte(digits.byte((b & 15).to_u64()))
         } else {
-            out.push(s[i..i + 1])
+            out.push_byte(b)
         }
         i = i + 1
     }
-    out
+    try { out.to_str()? } catch { std.Malformed{..} => "" }
 }
 
 priv fn run(cmd: str, args: Vec<str>) -> CliResult needs { std.sys.Fs, std.sys.Clock } {
