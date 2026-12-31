@@ -1,7 +1,90 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
+- Differential-review round 7 (bounded-read / ledger-cap residual).
+  The round-6 64 KiB manifest/journal caps only refused at decode,
+  after `read_text` had loaded the whole planted file; manifest,
+  restore-journal and ledger reads now go through a bounded
+  NoFollow/non-blocking fd read (fd stat kind+size, running-total
+  re-check, invalid UTF-8 refusal), so the cap bounds memory.
+  The ledger, previously uncapped, refuses text past 16 MiB, a
+  line past 4096 bytes, a migration name past 1024 bytes (live
+  writers refuse it too, so a written ledger always reopens) and
+  over 100,000 events, at parse and at read. Probed and ruled
+  out: a symlink inside a crashed `.tmp-*` capture tree is
+  unlinked, never followed, by the root-lock cleanup. Checksums
+  stay unkeyed by the same owner decision (2026-12-31).
+- Differential-review round 6 (recovery sidecar accounting /
+  cleanup swap / truncation residual). **Breaking:** the restore
+  journal now records `old_db_sha256`/`old_wal_sha256`/
+  `old_shm_sha256`/`old_journal_sha256`; a journal written
+  before this round is refused by recovery and kept for manual
+  recovery, like the round-4 checksum. Recovery accounts for
+  content, not just presence, in every crash state: a
+  `-journal`/`-shm` standing beside the committed database, a
+  lost old `-wal`/`-shm`/`-journal` before anything moved, a
+  same-presence substitute in a sidecar slot or at a rollback
+  name, a planted slot sidecar beside its rollback file, and a
+  lost old `-shm` in the rollback branch all refuse instead of
+  being installed, deleted or blessed; a crash with no old
+  database but sidecars already aside now rolls the sidecars
+  back. File cleanup unlinks (`Fs.remove`) instead of
+  tree-removing after its regular-file re-check, so a directory
+  swapped in between stands and a swapped-in symlink is
+  unlinked, never followed. Snapshot delete claims its
+  directory by renaming it to a `.tmp-delete-*` sibling and
+  re-verifying the manifest binding before tree removal. A
+  zero-byte ledger file (truncation to zero; no writer emits
+  one) is refused by both opens. Manifest/journal decode
+  refuses texts past 64 KiB and journal names past NAME_MAX.
+  Probed and ruled out: snapshot names colliding with internal
+  files (`manifest.txt`, `db.sqlite`, `dbtools-root`, case
+  variants), create over a broken-symlink name, ledger
+  field-count/overflow/partial-tail/blank-line lines, and
+  journal extra/duplicate fields. Tail truncation of the
+  ledger to a shorter valid history remains the documented
+  unkeyed-checksum rewind limit for a fresh opener (a holder
+  that saw the longer history still refuses). Checksums stay
+  unkeyed by the same owner decision (2026-12-31).
+- Differential-review round 5 (cleanup/regular-file/unkeyed
+  residual). Recovery now bounds even a journal whose unkeyed
+  checksum was recomputed: a staging/rollback name colliding with
+  the target, its sidecars, the journal file or the lock sentinel
+  is refused (committed cleanup could otherwise delete the
+  restored database/WAL, rollback could rename the journal onto
+  the target, cleanup could unlink the held lock sentinel), the
+  journal's `old_*_present` flags are enforced (a planted rollback
+  file where none was moved is never installed or deleted), and
+  rollback refuses a lost old `-wal`/`-journal` or an appeared
+  sidecar instead of rolling the old database back beside the new
+  WAL or a planted hot journal. File cleanup in restore/recovery
+  re-checks the regular-file kind at removal time, so a directory
+  swapped onto a staging/rollback name is left standing rather
+  than recursively deleted; tree removal remains only for crashed
+  `.tmp-*` capture staging and snapshot delete (a symlink inside
+  either tree is unlinked, never followed). Broken symlinks were
+  probed and already refused everywhere by the lstat-based kind
+  checks. The checksums stay unkeyed by the same owner decision
+  (2026-12-31); no key management is introduced silently.
+- Differential-review round 4 (manifest/restore/ledger data
+  integrity). **Breaking:** a ledger history whose first event is
+  above version 1 is now refused as a head gap (live `record`/
+  `begin_apply` and `Ledger.open` alike; re-applying version 1
+  after rolling everything back still works), and a restore
+  journal written before this round (no `journal_sha256`) is
+  refused by recovery and kept for manual recovery. The restore
+  journal now ends with `journal_sha256`, an unkeyed self-checksum
+  over every other field (same owner decision, 2026-12-31, as the
+  manifest/ledger checksums; a writer who recomputes it still
+  wins): hand-swapping two valid rollback names -- which would
+  have installed the old WAL as the database -- or stripping the
+  checksum is detected, and recovery refuses a directory/symlink
+  planted at any journal-named rollback/staging path instead of
+  renaming or recursively deleting it. A present-but-empty
+  `manifest_sha256=` is corruption, not a legacy manifest.
 - Audit fixes: multi-byte UTF-8 no longer panics in manifest
   escape/unescape or schema normalize/canonicalize; a final
   `CREATE TRIGGER ... END` followed only by whitespace/comments
@@ -127,8 +210,6 @@
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## 0.1.0
-
 - Initial release: SQLite file snapshot/branch/backup directories with
   manifests and streaming SHA-256 checksums, WAL/SHM sidecar handling,
   verified restore with overwrite guard and stale-sidecar removal,
@@ -138,3 +219,5 @@
 - Schema dump diff (added/removed/changed objects, column deltas for
   changed tables) with a text renderer.
 - CLI front end covering all of the above.
+
+Tested with Blood toolchain 0.0.28.

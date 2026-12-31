@@ -95,10 +95,26 @@ priv fn event_line(e: LedgerEvent) -> str {
 // Replay the event log into applied entries + pending intent,
 // validating every field and transition. Any inconsistency is
 // corruption and fails the whole open.
+// Deserialization bounds, fail-closed: no writer emits a ledger
+// anywhere near these (a line is kind/version/name/checksum/ms, the
+// name is capped at check_migration), so past them the file is not
+// a ledger this tool wrote and replay refuses before allocating
+// per-event state for it. The read side enforces the same text cap
+// while reading (read_text_capped), so the bound holds in memory,
+// not just at parse.
 priv fn ledger_parse(text: str) -> Result<Ledger, str> {
+    if text.len() > 16777216 {
+        return .Err("ledger is ${text.len()} bytes, over the 16777216-byte limit, refusing")
+    }
     let ledger = empty_ledger("")
     for line in text.lines() {
         if line.is_empty() { return .Err("corrupt ledger: blank line") }
+        if line.len() > 4096 {
+            return .Err("corrupt ledger: line over the 4096-byte limit")
+        }
+        if ledger.history.len() >= 100000 {
+            return .Err("corrupt ledger: over the 100000-event limit")
+        }
         let parts = line.split("\t")
         let kind = "applied"
         let fields = parts.clone()
@@ -126,6 +142,9 @@ priv fn ledger_parse(text: str) -> Result<Ledger, str> {
         }
         let name = unescape(fields[1])
         if name.is_empty() { return .Err("empty migration name in ledger line: ${line}") }
+        if name.len() > 1024 {
+            return .Err("migration name over the 1024-byte limit in ledger line")
+        }
         if !is_hex64(fields[2]) {
             return .Err("bad checksum format in ledger line: ${line}")
         }
@@ -173,7 +192,12 @@ priv fn Ledger.apply_event(mut l: Ledger, move event: LedgerEvent) -> Result<boo
         if l.is_applied(event.version) {
             return .Err("migration ${event.version} started after being applied")
         }
-        if !l.entries.is_empty() && event.version != top + 1 {
+        // Expected is top + 1 even when nothing is applied (top 0):
+        // a history starting above version 1 has a head gap -- the
+        // deleted-head-lines case, whose remaining per-line
+        // checksums still verify -- not an adoption baseline.
+        // pending() already requires the shipped set from version 1.
+        if event.version != top + 1 {
             return .Err("migration ${event.version} started out of order (expected ${top + 1})")
         }
         for e in l.entries {
@@ -198,7 +222,7 @@ priv fn Ledger.apply_event(mut l: Ledger, move event: LedgerEvent) -> Result<boo
                 if l.is_applied(event.version) {
                     return .Err("duplicate version ${event.version} in ledger")
                 }
-                if !l.entries.is_empty() && event.version != top + 1 {
+                if event.version != top + 1 {
                     return .Err("migration ${event.version} applied out of order (expected ${top + 1})")
                 }
                 for e in l.entries {
@@ -285,7 +309,17 @@ priv fn ledger_read(path: str) -> Result<Ledger, str> needs { std.sys.Fs } {
         .Ok(false) => return .Err("ledger does not exist: ${path}"),
         .Ok(true) => {},
     }
-    let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err("cannot read ledger ${path}") }
+    let text = match read_text_capped(path, 16777216, "ledger") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    // No writer emits a zero-byte ledger (the first save already
+    // holds an event), so an existing empty file is a truncation
+    // to zero or a stray touch, not a fresh ledger: refuse it
+    // rather than make every migration look pending again.
+    if text.is_empty() {
+        return .Err("ledger file is empty (truncated?): ${path}; delete it explicitly to start a new ledger")
+    }
     match ledger_parse(text) {
         .Ok(ledger) => {
             ledger.path = path.clone()
@@ -449,6 +483,9 @@ pub fn Ledger.pending_intent(l: Ledger) -> Option<LedgerEntry> {
 priv fn check_migration(migration: Migration) -> Result<str, str> {
     if migration.version == 0 { return .Err("migration version must be >= 1") }
     if migration.name.is_empty() { return .Err("migration name must not be empty") }
+    if migration.name.len() > 1024 {
+        return .Err("migration name is over the 1024-byte limit")
+    }
     .Ok(sha256_hex_str(migration.sql))
 }
 

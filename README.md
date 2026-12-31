@@ -77,7 +77,29 @@ whole.
 > was. Run recovery before opening a database whose restore may have
 > crashed: without it, an absent target beside a new `-wal` opens as
 > an empty database. A tampered journal (rollback names escaping the
-> target directory) is refused and kept for manual recovery.
+> target directory, two valid rollback names hand-swapped, or its
+> `journal_sha256` self-checksum stripped or mismatched) is
+> refused and kept for manual recovery; the checksum is unkeyed,
+> like the manifest's, by the same owner decision. A directory or
+> symlink planted at a journal-named rollback/staging path also
+> refuses recovery instead of being renamed or deleted. Because
+> the checksum is unkeyed, recovery additionally bounds a journal
+> whose checksum was recomputed: staging/rollback names colliding
+> with the target, its sidecars, the journal file or the lock
+> sentinel refuse, the journal's old-set presence flags are
+> enforced (a planted rollback file is never installed), and
+> rollback refuses a lost old `-wal`/`-journal` or an appeared
+> sidecar rather than rolling the old database back beside the
+> new WAL. The journal also records the old set's SHA-256 sums:
+> recovery accounts for content, not just presence, in every
+> crash state -- a same-presence substitute at a rollback name
+> or in a sidecar slot, a lost `-shm`, or a `-journal`/`-shm`
+> standing beside the committed database all refuse and keep
+> the journal instead of being installed, deleted or blessed.
+> A journal written before those hash fields existed is refused
+> the same way. Manifest and journal texts past 64 KiB refuse
+> at a bounded read (fd stat + running total, NoFollow), so the
+> cap bounds memory, not just decode; invalid UTF-8 refuses too.
 >
 > **Sidecars:** `-wal` is captured and restored with the database.
 > `-shm` is captured for the record but never restored as data — the
@@ -153,8 +175,10 @@ error. API surface:
 each migration's SQL. It persists to a plain-text, append-only event
 log (`started`/`applied`/`rolled_back`/`aborted`, one tab-separated,
 checksummed record per line, rewritten atomically); a hand-edited,
-torn, backdated or impossible line (gap, duplicate, non-top
-rollback) makes `Ledger.open` fail rather than guess. Timestamps
+torn, backdated or impossible line (gap -- including a history
+whose first event is above version 1, e.g. deleted head lines --
+duplicate, non-top rollback) makes `Ledger.open` fail rather
+than guess. Timestamps
 never go backwards, which also stops verbatim replay of an old line
 (its checksum still verifies, its old timestamp does not). The
 checksum is unkeyed: it detects corruption and hand edits, not a
@@ -164,9 +188,15 @@ writer who rewrites the whole file and recomputes checksums. **Owner decision
 management design (where the key lives, rotation, recovery), and
 until then authenticity against a whole-file rewriter is not
 claimed. `open` requires an existing
-file, so a typo'd path cannot make every migration look pending;
+non-empty file (a zero-byte ledger is a truncation to zero, not
+a fresh start, and both opens refuse it), so a typo'd path
+cannot make every migration look pending;
 `open_or_create` starts one, and `open_or_create("")` is a volatile
-in-memory ledger. Every mutation holds an exclusive cross-process
+in-memory ledger. Deserialization is bounded fail-closed: ledger
+text past 16 MiB, a line past 4096 bytes, a migration name past
+1024 bytes (live writers refuse it too) or over 100,000 events
+refuse at open/parse, and the file read itself is capped the
+same way. Every mutation holds an exclusive cross-process
 lock on the ledger file and reloads it first, so concurrent recorders
 cannot lose each other's entries. That reload is checked: if the
 file was rewound to an older copy or forked, a holder that already
@@ -316,7 +346,7 @@ The CLI stamps captures with the wall clock; the library takes
 blood test
 ```
 
-48 tests against real temporary files (`std.test.TempDir`): capture
+55 tests against real temporary files (`std.test.TempDir`): capture
 with sidecars and manifest checksums, refusal of non-SQLite/missing/
 duplicate/bad-name inputs, branch independence and corrupted-parent
 refusal, backup/restore round trip with overwrite guard and stale
@@ -343,7 +373,26 @@ refused, next restore auto-recovers), prune missing-root refusal
 and crashed-capture staging cleanup, ledger rewind/fork refusal by
 a holder that saw the longer history, and schema-diff
 garbage/duplicate/truncated refusal, virtual-table columns,
-single-quoted identifiers and complex trigger/view bodies. CLI exit codes and cross-process contention
+single-quoted identifiers and complex trigger/view bodies. Round 4
+adds restore-journal self-checksum tamper (swapped rollback names,
+stripped checksum, planted directory at a rollback name),
+present-but-empty manifest checksum refusal, and ledger head-gap
+refusal. Round 5 adds journal name-collision (target/journal/lock
+sentinel), present-flag and lost/appeared-sidecar refusal, plus
+broken-symlink and cleanup-tree symlink negative tests. Round 6
+adds old-set content accounting in recovery (committed-state
+appeared `-journal`/`-shm`, pre-move lost/swapped sidecars,
+rollback-name substitutes, lost `-shm`, no-old-database sidecar
+rollback), unlink-only file cleanup, snapshot delete claiming
+its directory by rename before tree removal, zero-byte ledger
+refusal, and 64 KiB manifest/journal decode bounds. Round 7
+makes those bounds hold at read time (bounded NoFollow fd read
+for manifest/journal/ledger, invalid UTF-8 refusal) and adds
+ledger deserialization caps (16 MiB text, 4096-byte line,
+1024-byte name, 100,000 events; oversize checksummed name and
+oversize journal/manifest files refused, name at cap accepted).
+CLI exit
+codes and cross-process contention
 (exactly one winner for a same-name snapshot and a same-version
 ledger record) were additionally verified with the built CLI.
 

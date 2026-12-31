@@ -788,17 +788,20 @@ test "ledger strict open, strict parse, set validation, rollback rules" {
         dup_names.push(mig(1, "same"))
         dup_names.push(mig(2, "same"))
         assert validate_migrations(dup_names) is .Err(_)
-        // Out-of-order and gap records are refused live, too.
-        assert fresh.record(mig(2, "two"), 100) is .Ok(_)
+        // Out-of-order and gap records are refused live, too --
+        // including a first record above version 1 (head gap).
+        assert fresh.record(mig(2, "two"), 100) is .Err(_)
+        assert fresh.record(mig(1, "one"), 100) is .Ok(_)
         assert fresh.record(mig(1, "one"), 200) is .Err(_)
         assert fresh.record(mig(4, "four"), 200) is .Err(_)
+        assert fresh.record(mig(2, "two"), 200) is .Ok(_)
         assert fresh.record(mig(3, "three"), 200) is .Ok(_)
         // Rollback only the top; history is append-only.
         assert fresh.record_rollback(2, 300) is .Err(_)
         assert fresh.record_rollback(3, 300) is .Ok(true)
-        assert fresh.history.len() == 3
-        assert fresh.record(mig(3, "three"), 400) is .Ok(_)
         assert fresh.history.len() == 4
+        assert fresh.record(mig(3, "three"), 400) is .Ok(_)
+        assert fresh.history.len() == 5
         assert fresh.current_version() == 3
     }
 }
@@ -1436,6 +1439,10 @@ priv fn crash_journal(
         old_shm: "${old_prefix}shm", old_journal: "${old_prefix}journal",
         old_db_present: true, old_wal_present: true,
         old_shm_present: true, old_journal_present: true,
+        old_db_sha256: sha256_hex(db_bytes("old-data")),
+        old_wal_sha256: sha256_hex(wal_bytes("old-wal")),
+        old_shm_sha256: sha256_hex_str("old-shm"),
+        old_journal_sha256: sha256_hex_str("old-journal"),
     }
 }
 
@@ -1505,7 +1512,7 @@ test "restore crash journal recovers old set, committed cleanup, tampered journa
         // leaving the old set as anonymous dotfiles.
         write_db(target, "old-data")?
         std.sys.Fs.rename(target, "${work}/.dbtools-old-crashdb")?
-        std.sys.Fs.rename("${target}-wal", "${work}/.dbtools-old-crashwal")?
+        std.sys.Fs.write("${work}/.dbtools-old-crashwal", wal_bytes("old-wal"))?
         std.sys.Fs.write("${work}/.dbtools-old-crashshm", std.bytes.of_str("old-shm"))?
         std.sys.Fs.write("${work}/.dbtools-old-crashjournal", std.bytes.of_str("old-journal"))?
         std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
@@ -1670,4 +1677,508 @@ test "audit utf8 escape schema trigger eof" {
         assert objects[2].kind == "TRIGGER"
     }
     assert ok_diff(diff_schema("${base};", "${base}\n")).is_empty()
+}
+
+test "differential journal checksum manifest empty checksum ledger head gap" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let src = tmp.join("app.db")?
+        write_db(src, "new-data")?
+        std.sys.Fs.write("${src}-wal", wal_bytes("new-wal"))?
+        let m = ok_manifest(backup_create(root, "b1", src, 1))
+        // A present-but-empty manifest checksum is not a legacy
+        // manifest (which has no such line); it is corruption.
+        let mp = "${root}/b1/manifest.txt"
+        let original = std.sys.Fs.read_text(mp)?
+        let cut: u64 = try { original.find("manifest_sha256=")? } catch { _ => 0 }
+        assert cut > 0
+        std.sys.write_text(mp, "${original[0..cut]}manifest_sha256=\n")?
+        assert read_manifest(root, "b1") is .Err(_)
+        std.sys.write_text(mp, original)?
+        // Crash mid-swap, then hand-swap the journal's rollback names
+        // for the database and the WAL. Both names stay inside the
+        // valid prefix, so name validation alone cannot catch it:
+        // without a journal self-checksum recovery would install the
+        // old WAL as the database and the old database as the WAL.
+        let target = "${work}/app.db"
+        write_db(target, "old-data")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("old-wal"))?
+        std.sys.Fs.write("${target}-shm", std.bytes.of_str("old-shm"))?
+        std.sys.Fs.write("${target}-journal", std.bytes.of_str("old-journal"))?
+        let old_db_sha = sha_of_file(target)
+        let old_wal_sha = sha_of_file("${target}-wal")
+        std.sys.Fs.rename(target, "${work}/.dbtools-old-crashdb")?
+        std.sys.Fs.rename("${target}-wal", "${work}/.dbtools-old-crashwal")?
+        std.sys.Fs.rename("${target}-shm", "${work}/.dbtools-old-crashshm")?
+        std.sys.Fs.rename("${target}-journal", "${work}/.dbtools-old-crashjournal")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
+        write_db("${work}/.dbtools-stage-db-crash", "new-data")?
+        let journal = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        assert write_restore_journal(restore_journal_path(target), work, journal) is .Ok(_)
+        let journal_text = std.sys.Fs.read_text(restore_journal_path(target))?
+        assert journal_text.contains("journal_sha256=")
+        let swapped = journal_text
+            .replace(".dbtools-old-crashdb", ".dbtools-old-swapmark")
+            .replace(".dbtools-old-crashwal", ".dbtools-old-crashdb")
+            .replace(".dbtools-old-swapmark", ".dbtools-old-crashwal")
+        std.sys.write_text(restore_journal_path(target), swapped)?
+        assert restore_recover(target) is .Err(_)
+        assert !std.sys.Fs.exists(target)?
+        assert sha_of_file("${work}/.dbtools-old-crashdb") == old_db_sha
+        assert sha_of_file("${work}/.dbtools-old-crashwal") == old_wal_sha
+        assert std.sys.Fs.exists(restore_journal_path(target))?
+        // Stripping the checksum line must not downgrade recovery to
+        // trusting the journal: recovery renames/deletes, so unlike
+        // a legacy manifest it refuses and keeps the journal.
+        let jcut: u64 = try { journal_text.find("journal_sha256=")? } catch { _ => 0 }
+        assert jcut > 0
+        std.sys.write_text(restore_journal_path(target), journal_text[0..jcut])?
+        assert restore_recover(target) is .Err(_)
+        assert sha_of_file("${work}/.dbtools-old-crashdb") == old_db_sha
+        assert std.sys.Fs.exists(restore_journal_path(target))?
+        // The intact journal still recovers the old set exactly.
+        std.sys.write_text(restore_journal_path(target), journal_text)?
+        assert restore_recover(target) is .Ok(true)
+        assert sha_of_file(target) == old_db_sha
+        assert sha_of_file("${target}-wal") == old_wal_sha
+        assert leftover_count(work)? == 0
+        // Committed cleanup must not recursively delete a directory
+        // planted at a rollback name since the crash.
+        write_db(target, "new-data")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
+        std.sys.Fs.make_dir_all("${work}/.dbtools-old-donedb")?
+        std.sys.write_text("${work}/.dbtools-old-donedb/victim.txt", "victim-content")?
+        let done = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-done")
+        assert write_restore_journal(restore_journal_path(target), work, done) is .Ok(_)
+        assert restore_recover(target) is .Err(_)
+        assert std.sys.Fs.read_text("${work}/.dbtools-old-donedb/victim.txt")? == "victim-content"
+        assert sha_of_file(target) == m.db_sha256
+        assert std.sys.Fs.exists(restore_journal_path(target))?
+        std.sys.Fs.remove_tree("${work}/.dbtools-old-donedb")?
+        std.sys.Fs.remove_tree(restore_journal_path(target))?
+        // Ledger head gap: a history whose first event is version 2
+        // (head lines deleted, remaining checksums still valid) is
+        // a gap, not an adoption baseline -- pending() already
+        // requires the shipped set to start at version 1.
+        let fresh = open_ledger(tmp.join("headgap.ledger")?)
+        assert fresh.record(mig(2, "two"), 100) is .Err(_)
+        assert fresh.begin_apply(mig(2, "two"), 100) is .Err(_)
+        let sha2 = sha256_hex_str(mig(2, "two").sql)
+        let lpath = tmp.join("headgap-raw.ledger")?
+        std.sys.write_text(lpath, raw_ledger_line("applied\t2\ttwo\t${sha2}\t100"))?
+        assert Ledger.open(lpath) is .Err(_)
+        std.sys.write_text(lpath, raw_ledger_line("started\t2\ttwo\t${sha2}\t100"))?
+        assert Ledger.open(lpath) is .Err(_)
+        // From version 1 the same ledger works, including re-applying
+        // version 1 after rolling everything back.
+        assert fresh.record(mig(1, "one"), 100) is .Ok(_)
+        assert fresh.record(mig(2, "two"), 200) is .Ok(_)
+        assert fresh.record_rollback(2, 300) is .Ok(true)
+        assert fresh.record_rollback(1, 400) is .Ok(true)
+        assert fresh.record(mig(1, "one"), 500) is .Ok(_)
+        assert fresh.current_version() == 1
+    }
+}
+
+test "differential cleanup regular broken symlink residual" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        // A broken symlink is present, not absent: kind checks are
+        // lstat-based, so every regular-file rail refuses it by
+        // name instead of writing/renaming through the link.
+        let victim = tmp.join("victim.txt")?
+        let link = tmp.join("link.txt")?
+        std.sys.Fs.symlink(victim, link)?
+        assert kind_of(link) is .Ok(.Some(.Symlink))
+        assert regular_or_absent(link, "x") is .Err(_)
+        let lpath = tmp.join("migrations.ledger")?
+        std.sys.Fs.symlink(tmp.join("victim.ledger")?, lpath)?
+        assert Ledger.open_or_create(lpath) is .Err(_)
+        assert Ledger.open(lpath) is .Err(_)
+        // Crashed-capture cleanup and snapshot delete remove trees,
+        // but a symlink inside the tree is unlinked, never
+        // followed into the directory it points at.
+        let root = tmp.join("backups")?
+        let victim_dir = tmp.join("victimdir")?
+        std.sys.Fs.make_dir_all(victim_dir)?
+        std.sys.write_text("${victim_dir}/keep.txt", "keep")?
+        std.sys.Fs.make_dir_all("${root}/.tmp-evil")?
+        std.sys.Fs.symlink(victim_dir, "${root}/.tmp-evil/link")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        assert backup_create(root, "b1", src, 1) is .Ok(_)
+        assert std.sys.Fs.read_text("${victim_dir}/keep.txt")? == "keep"
+        std.sys.Fs.symlink(victim_dir, "${root}/b1/link")?
+        assert snapshot_delete(root, "b1") is .Ok(true)
+        assert std.sys.Fs.read_text("${victim_dir}/keep.txt")? == "keep"
+        // Broken-symlink target and source sidecars refuse, and
+        // nothing is created at the link destination.
+        assert backup_create(root, "b2", src, 2) is .Ok(_)
+        let target = tmp.join("target.db")?
+        std.sys.Fs.symlink(tmp.join("tvictim.db")?, target)?
+        assert restore(root, "b2", target, false) is .Err(_)
+        assert !std.sys.Fs.exists(tmp.join("tvictim.db")?)?
+        std.sys.Fs.symlink(tmp.join("nope-wal")?, "${src}-wal")?
+        assert backup_create(root, "b3", src, 3) is .Err(_)
+        std.sys.Fs.remove_tree("${src}-wal")?
+        std.sys.Fs.symlink(tmp.join("nope-journal")?, "${src}-journal")?
+        assert backup_create(root, "b3", src, 3) is .Err(_)
+    }
+}
+
+test "differential journal collision present-flag residual" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let src = tmp.join("app.db")?
+        write_db(src, "new-data")?
+        std.sys.Fs.write("${src}-wal", wal_bytes("new-wal"))?
+        let m = ok_manifest(backup_create(root, "b1", src, 1))
+        // The checksum is unkeyed, so a recomputed journal must
+        // still be bounded: a rollback name equal to the target
+        // leaf (target itself rollback-shaped) would make
+        // committed cleanup delete the restored database and WAL.
+        let shaped = "${work}/.dbtools-old-crashdb"
+        write_db(shaped, "new-data")?
+        std.sys.Fs.write("${shaped}-wal", wal_bytes("new-wal"))?
+        let j = crash_journal(shaped, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        assert write_restore_journal(restore_journal_path(shaped), work, j) is .Ok(_)
+        assert restore_recover(shaped) is .Err(_)
+        assert sha_of_file(shaped) == m.db_sha256
+        assert std.sys.Fs.exists("${shaped}-wal")?
+        assert std.sys.Fs.exists(restore_journal_path(shaped))?
+        std.sys.Fs.remove_tree(restore_journal_path(shaped))?
+        // Same rail for the journal file and lock sentinel names:
+        // rollback must never rename the journal onto the target,
+        // and cleanup must never unlink the held lock sentinel.
+        let target = "${work}/app.db"
+        // Name the rollback file exactly the journal basename via
+        // a shaped leaf.
+        let shaped2 = "${work}/dbtools-old-x"
+        write_db(shaped2, "old-data")?
+        let j3 = crash_journal(shaped2, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        j3.old_db = ".dbtools-old-x.restore-journal"
+        assert write_restore_journal(restore_journal_path(shaped2), work, j3) is .Ok(_)
+        assert restore_recover(shaped2) is .Err(_)
+        assert std.sys.Fs.exists(restore_journal_path(shaped2))?
+        std.sys.Fs.remove_tree(restore_journal_path(shaped2))?
+        let j4 = crash_journal(shaped2, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        j4.old_wal = ".dbtools-old-x.lock"
+        assert write_restore_journal(restore_journal_path(shaped2), work, j4) is .Ok(_)
+        assert restore_recover(shaped2) is .Err(_)
+        std.sys.Fs.remove_tree(restore_journal_path(shaped2))?
+        // Present flags are enforced: a planted rollback file
+        // where the journal says none was moved is never installed
+        // as the database.
+        write_db("${work}/.dbtools-old-plantdb", "planted")?
+        let j5 = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-plant")
+        j5.old_db_present = false
+        j5.old_wal_present = false
+        j5.old_shm_present = false
+        j5.old_journal_present = false
+        j5.old_db_sha256 = ""
+        j5.old_wal_sha256 = ""
+        j5.old_shm_sha256 = ""
+        j5.old_journal_sha256 = ""
+
+        assert write_restore_journal(restore_journal_path(target), work, j5) is .Ok(_)
+        assert restore_recover(target) is .Err(_)
+        assert !std.sys.Fs.exists(target)?
+        assert std.sys.Fs.exists(restore_journal_path(target))?
+        std.sys.Fs.remove_tree(restore_journal_path(target))?
+        std.sys.Fs.remove_tree("${work}/.dbtools-old-plantdb")?
+        // Lost old WAL: new WAL installed, old database aside, old
+        // WAL gone from its rollback name. Rolling back would
+        // replay the new WAL over the old database; refuse.
+        write_db(target, "old-data")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("old-wal"))?
+        std.sys.Fs.rename(target, "${work}/.dbtools-old-crashdb")?
+        std.sys.Fs.remove_tree("${target}-wal")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
+        let j6 = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        assert write_restore_journal(restore_journal_path(target), work, j6) is .Ok(_)
+        assert restore_recover(target) is .Err(_)
+        assert std.sys.Fs.exists(restore_journal_path(target))?
+        assert std.sys.Fs.exists("${work}/.dbtools-old-crashdb")?
+        std.sys.Fs.remove_tree(restore_journal_path(target))?
+        // Appeared sidecar: a -journal where none was journalled,
+        // old database aside. Refuse instead of rolling back
+        // beside a hot journal that was never the old set's.
+        std.sys.Fs.remove_tree("${target}-wal")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("old-wal"))?
+        std.sys.Fs.rename("${target}-wal", "${work}/.dbtools-old-crashwal")?
+        std.sys.write_text("${target}-journal", "planted-journal")?
+        let j7 = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        j7.old_journal_present = false
+        j7.old_shm_present = false
+        j7.old_journal_sha256 = ""
+        j7.old_shm_sha256 = ""
+
+        assert write_restore_journal(restore_journal_path(target), work, j7) is .Ok(_)
+        assert restore_recover(target) is .Err(_)
+        assert std.sys.Fs.exists(restore_journal_path(target))?
+        std.sys.Fs.remove_tree(restore_journal_path(target))?
+        std.sys.Fs.remove_tree("${target}-journal")?
+        // The intact state still recovers the old set exactly:
+        // negative rails must not break the legitimate path.
+        let j8 = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        j8.old_journal_present = false
+        j8.old_shm_present = false
+        j8.old_journal_sha256 = ""
+        j8.old_shm_sha256 = ""
+
+        assert write_restore_journal(restore_journal_path(target), work, j8) is .Ok(_)
+        assert restore_recover(target) is .Ok(true)
+        assert std.sys.Fs.exists(target)?
+        assert std.sys.Fs.exists("${target}-wal")?
+    }
+}
+
+test "differential recovery sidecar accounting content swap residual" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let src = tmp.join("app.db")?
+        write_db(src, "new-data")?
+        std.sys.Fs.write("${src}-wal", wal_bytes("new-wal"))?
+        let m = ok_manifest(backup_create(root, "b1", src, 1))
+        let target = "${work}/app.db"
+        // Committed set plus a -journal/-shm the swap never
+        // installed: cleanup must not bless a hot journal beside
+        // the new database.
+        write_db(target, "new-data")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
+        std.sys.write_text("${target}-journal", "planted-hot-journal")?
+        let ja = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        assert write_restore_journal(restore_journal_path(target), work, ja) is .Ok(_)
+        assert restore_recover(target) is .Err(_)
+        assert std.sys.Fs.exists(restore_journal_path(target))?
+        assert std.sys.Fs.read_text("${target}-journal")? == "planted-hot-journal"
+        std.sys.Fs.remove_tree("${target}-journal")?
+        std.sys.write_text("${target}-shm", "planted-shm")?
+        assert restore_recover(target) is .Err(_)
+        std.sys.Fs.remove_tree("${target}-shm")?
+        assert restore_recover(target) is .Ok(true)
+        // Pre-move crash, old set in place, but the old -wal was
+        // lost: recovery must not clean the journal up around an
+        // old database beside a missing WAL.
+        write_db(target, "old-data")?
+        std.sys.Fs.write("${target}-shm", std.bytes.of_str("old-shm"))?
+        std.sys.Fs.write("${target}-journal", std.bytes.of_str("old-journal"))?
+        let jb = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        assert write_restore_journal(restore_journal_path(target), work, jb) is .Ok(_)
+        assert restore_recover(target) is .Err(_)
+        assert std.sys.Fs.exists(restore_journal_path(target))?
+        // Same-presence substitute: the slot -wal holds the new
+        // WAL's bytes, not the old WAL the journal recorded.
+        std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
+        assert restore_recover(target) is .Err(_)
+        assert sha_of_file("${target}-wal") == m.wal_sha256
+        // The genuine old set in place still recovers cleanly.
+        std.sys.Fs.write("${target}-wal", wal_bytes("old-wal"))?
+        assert restore_recover(target) is .Ok(true)
+        assert !std.sys.Fs.exists(restore_journal_path(target))?
+        // Rollback branch: a planted slot -journal beside its
+        // rollback file is refused, never deleted to make room.
+        std.sys.Fs.rename(target, "${work}/.dbtools-old-crashdb")?
+        std.sys.Fs.rename("${target}-wal", "${work}/.dbtools-old-crashwal")?
+        std.sys.Fs.rename("${target}-shm", "${work}/.dbtools-old-crashshm")?
+        std.sys.Fs.rename("${target}-journal", "${work}/.dbtools-old-crashjournal")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
+        std.sys.write_text("${target}-journal", "planted-slot-journal")?
+        let jc = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        assert write_restore_journal(restore_journal_path(target), work, jc) is .Ok(_)
+        assert restore_recover(target) is .Err(_)
+        assert std.sys.Fs.read_text("${target}-journal")? == "planted-slot-journal"
+        std.sys.Fs.remove_tree("${target}-journal")?
+        // Lost old -shm (neither in place nor aside) also refuses,
+        // like the lost -wal/-journal rails.
+        std.sys.Fs.remove_tree("${work}/.dbtools-old-crashshm")?
+        assert restore_recover(target) is .Err(_)
+        std.sys.Fs.write("${work}/.dbtools-old-crashshm", std.bytes.of_str("old-shm"))?
+        // A substitute at a rollback name (right presence, wrong
+        // bytes) is never installed as the old database.
+        write_db("${work}/.dbtools-old-crashdb", "planted-data")?
+        assert restore_recover(target) is .Err(_)
+        assert !std.sys.Fs.exists(target)?
+        write_db("${work}/.dbtools-old-crashdb", "old-data")?
+        assert restore_recover(target) is .Ok(true)
+        assert sha_of_file(target) == sha256_hex(db_bytes("old-data"))
+        assert sha_of_file("${target}-wal") == sha256_hex(wal_bytes("old-wal"))
+        // No old database, only old sidecars moved aside before
+        // the crash: rollback restores the sidecars, no database.
+        std.sys.Fs.remove_tree(target)?
+        std.sys.Fs.rename("${target}-wal", "${work}/.dbtools-old-crashwal")?
+        std.sys.Fs.rename("${target}-shm", "${work}/.dbtools-old-crashshm")?
+        std.sys.Fs.rename("${target}-journal", "${work}/.dbtools-old-crashjournal")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
+        let jd = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        jd.old_db_present = false
+        jd.old_db_sha256 = ""
+        assert write_restore_journal(restore_journal_path(target), work, jd) is .Ok(_)
+        assert restore_recover(target) is .Ok(true)
+        assert !std.sys.Fs.exists(target)?
+        assert sha_of_file("${target}-wal") == sha256_hex(wal_bytes("old-wal"))
+        assert leftover_count(work)? == 0
+    }
+}
+
+test "differential cleanup unlink ledger empty decode bounds residual" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        // File cleanup unlinks, never tree-removes: a directory
+        // standing at a cleanup name keeps its contents, and a
+        // symlink is unlinked itself, not followed.
+        let dir = tmp.join("cleanup-dir")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("${dir}/keep.txt", "keep")?
+        remove_quiet_file(dir)
+        assert std.sys.Fs.read_text("${dir}/keep.txt")? == "keep"
+        let victim = tmp.join("victimdir")?
+        std.sys.Fs.make_dir_all(victim)?
+        std.sys.write_text("${victim}/keep.txt", "keep")?
+        let link = tmp.join("cleanup-link")?
+        std.sys.Fs.symlink(victim, link)?
+        remove_quiet_file(link)
+        assert std.sys.Fs.read_text("${victim}/keep.txt")? == "keep"
+        // A zero-byte ledger file is a truncation, not a fresh
+        // ledger: both opens refuse it.
+        let lp = tmp.join("empty.ledger")?
+        std.sys.write_text(lp, "")?
+        assert Ledger.open(lp) is .Err(_)
+        assert Ledger.open_or_create(lp) is .Err(_)
+        // Oversize manifest/journal texts refuse at decode, and a
+        // journal rollback name past NAME_MAX is invalid.
+        let big = "x"
+        let i: u64 = 0
+        loop {
+            if i >= 17 { break }
+            big = "${big}${big}"
+            i = i + 1
+        }
+        assert manifest_decode(big) is .Err(_)
+        assert restore_journal_decode(big) is .Err(_)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "new-data")?
+        std.sys.Fs.write("${src}-wal", wal_bytes("new-wal"))?
+        let m = ok_manifest(backup_create(root, "b1", src, 1))
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let j = crash_journal("${work}/app.db", m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        let long = ".dbtools-old-"
+        let k: u64 = 0
+        loop {
+            if k >= 300 { break }
+            long = "${long}a"
+            k = k + 1
+        }
+        j.old_db = long
+        assert restore_journal_decode(restore_journal_encode(j)) is .Err(_)
+        // A journal without the old-set hash fields (written
+        // before they existed) refuses instead of trusting
+        // presence flags alone.
+        let j2 = crash_journal("${work}/app.db", m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        let text = restore_journal_encode(j2)
+        let cut: u64 = try { text.find("old_db_sha256=")? } catch { _ => 0 }
+        assert cut > 0
+        assert restore_journal_decode(text[0..cut]) is .Err(_)
+        // Snapshot delete claims by rename and leaves no staging
+        // or claimed tree behind.
+        assert snapshot_delete(root, "b1") is .Ok(true)
+        assert leftover_count(root)? == 0
+        assert !std.sys.Fs.exists("${root}/b1")?
+    }
+}
+
+test "differential bounded read ledger caps residual" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        let _m = ok_manifest(backup_create(root, "b1", src, 1))
+        // Oversize manifest file: refused by the bounded read
+        // itself (stat + running total), not after loading it
+        // whole for decode to refuse.
+        let big = "x"
+        let i: u64 = 0
+        loop {
+            if i >= 20 { break }
+            big = "${big}${big}"
+            i = i + 1
+        }
+        std.sys.write_text("${root}/b1/manifest.txt", big)?
+        assert read_manifest(root, "b1") is .Err(_)
+        // Invalid UTF-8 manifest bytes refuse, never decode as "".
+        let bad = Vec.new<u8>()
+        bad.push(255)
+        bad.push(254)
+        std.sys.Fs.write("${root}/b1/manifest.txt", bad)?
+        assert read_manifest(root, "b1") is .Err(_)
+        // Oversize restore journal: recovery refuses and keeps it.
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let target = "${work}/app.db"
+        write_db(target, "old")?
+        std.sys.write_text(restore_journal_path(target), big)?
+        assert restore_recover(target) is .Err(_)
+        assert std.sys.Fs.exists(restore_journal_path(target))?
+        // Ledger caps: a checksummed line with a 131072-byte name
+        // (valid checksum, so only the bound can refuse it).
+        let name = "n"
+        let j: u64 = 0
+        loop {
+            if j >= 17 { break }
+            name = "${name}${name}"
+            j = j + 1
+        }
+        let sqlsha = sha256_hex_str("sql")
+        let body = "applied\t1\t${name}\t${sqlsha}\t1000"
+        let lp = tmp.join("big.ledger")?
+        std.sys.write_text(lp, "${body}\t#${sha256_hex_str(body)}\n")?
+        assert Ledger.open(lp) is .Err(_)
+        assert Ledger.open_or_create(lp) is .Err(_)
+        // Name exactly at the 1024-byte cap still opens.
+        let ok_name = "n"
+        let k: u64 = 0
+        loop {
+            if k >= 10 { break }
+            ok_name = "${ok_name}${ok_name}"
+            k = k + 1
+        }
+        let ok_body = "applied\t1\t${ok_name}\t${sqlsha}\t1000"
+        let ok_lp = tmp.join("ok.ledger")?
+        std.sys.write_text(ok_lp, "${ok_body}\t#${sha256_hex_str(ok_body)}\n")?
+        assert Ledger.open(ok_lp) is .Ok(_)
+        // Live writer refuses a name the reader would refuse.
+        let ledger = match Ledger.open_or_create("") {
+            .Ok(v) => v,
+            .Err(_) => empty_ledger(""),
+        }
+        assert ledger.record(
+            Migration { version: 1, name: "${ok_name}x", sql: "sql" }, 1000) is .Err(_)
+        // Ledger text past 16 MiB refuses at parse.
+        let huge = "x"
+        let q: u64 = 0
+        loop {
+            if q >= 24 { break }
+            huge = "${huge}${huge}"
+            q = q + 1
+        }
+        assert ledger_parse("${huge}x") is .Err(_)
+    }
 }
