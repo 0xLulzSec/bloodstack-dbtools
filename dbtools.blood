@@ -37,8 +37,10 @@ namespace bloodstack_dbtools
 //     restore. A snapshot whose manifest claims a -journal is
 //     refused: capture refuses a hot journal, so such a manifest did
 //     not come from this tool.
-//   * Restore holds an exclusive advisory lock on the target
-//     (std.sys.Fs.lock_path sentinel beside it) for the whole swap.
+//   * Restore holds a shared lock on the snapshot root plus an
+//     exclusive advisory lock on the target for the whole swap;
+//     creators/delete/prune hold the root lock exclusively (see
+//     cross-process locking below), so processes cannot interleave.
 //
 // Consistency limit, stated plainly: this is still file copy, not the
 // SQLite Online Backup API. The before/after hash check detects a
@@ -74,6 +76,16 @@ pub struct Manifest {
 pub struct VerifyReport {
     pub name: str
     pub ok: bool
+    pub problems: Vec<str>
+}
+
+// Result of listing a root that may contain broken entries: the
+// manifests that decoded and bound to their directory, plus one
+// problem per entry that did not. `list_snapshots` is the strict
+// wrapper that fails when `problems` is non-empty, so retention can
+// never silently miscount because a manifest was corrupt.
+pub struct SnapshotListing {
+    pub manifests: Vec<Manifest>
     pub problems: Vec<str>
 }
 
@@ -132,6 +144,42 @@ priv fn unescape(s: str) -> str {
     out
 }
 
+// Strict form of the escape language above: only \\, \t, \n, \r are
+// valid escapes. Anything else (a lone trailing backslash, \z, ...)
+// was not written by escape() and is refused rather than guessed at,
+// so two different manifest/ledger texts can never decode alike.
+priv fn valid_escaped(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == 92 {
+            if i + 1 >= s.len() { return false }
+            let n = s.byte(i + 1)
+            if n != 92 && n != 116 && n != 110 && n != 114 { return false }
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    true
+}
+
+// Canonical decimal only: parse_u64 alone would accept '+5'/'007'
+// spellings the writers never emit; a manifest/ledger field is
+// canonical or corrupt. Overflow is refused, never wrapped.
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    if s.len() > 1 && s.byte(0) == 48 { return .None }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        i = i + 1
+    }
+    try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+}
+
 // Names become directory names under the root, so they are restricted to
 // a safe alphabet: no separators, no dot-segments, no leading dot/dash.
 pub fn valid_name(name: str) -> bool {
@@ -148,12 +196,6 @@ pub fn valid_name(name: str) -> bool {
         i = i + 1
     }
     true
-}
-
-// Lenient number parse for the ledger's own record format; manifest
-// decoding parses strictly and does not use this.
-priv fn num(s: str) -> u64 {
-    std.num.parse_u64(s) ?? 0
 }
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } {
@@ -241,6 +283,127 @@ priv fn fresh_sibling(dir: str, prefix: str) -> str needs { std.sys.Fs } {
         if !exists(candidate) || i >= 999 { return candidate }
         i = i + 1
     }
+}
+
+// ---------- cross-process locking ----------
+//
+// One advisory lock per snapshot root (sentinel `<root>/.dbtools-root.lock`,
+// a dotfile list_snapshots ignores): creators, delete and prune hold it
+// exclusively for their whole read-modify-write, so two processes can
+// never publish the same name, delete a parent mid-branch, or prune a
+// snapshot mid-restore. Restore, verify and list hold it shared.
+// Internal *_locked helpers assume the caller already holds the root
+// lock; public entry points acquire it. flock is per open-file
+// description, so re-acquiring in the same process would deadlock --
+// never call a public locking entry point while holding the root lock.
+
+priv fn root_lock_path(root: str) -> str {
+    join2(root, "dbtools-root")
+}
+
+// std lock_path(path) locks a sentinel `.<leaf>.lock` beside path.
+// Two sentinel rails on top of it:
+//
+// * A pre-planted sentinel that is not a regular file (FIFO,
+//   symlink, directory, device) is refused by name before opening
+//   anything: opening a FIFO could block, following a symlink
+//   would lock the wrong file. lock_path itself also refuses
+//   those, so a swap between this check and the open still fails
+//   closed rather than hanging or locking through a link.
+// * A leaf longer than 249 bytes is a legal filename, but its
+//   sentinel `.<leaf>.lock` would exceed the 255-byte NAME_MAX and
+//   every lock would fail ENAMETOOLONG. Those leaves lock a hashed
+//   stand-in beside the file instead (`.dbtools-lock-<sha256>.lock`);
+//   leaves of 249 bytes or fewer keep the exact legacy sentinel,
+//   so mixed-version processes still exclude each other wherever
+//   the old sentinel could exist at all.
+priv fn lockable_path(path: str) -> str {
+    let leaf = path_leaf(path)
+    if leaf.len() <= 249 { return path.clone() }
+    let parent = path_parent(path)
+    join2(parent, "dbtools-lock-${sha256_hex_str(leaf)}")
+}
+
+priv fn sentinel_path(path: str) -> str {
+    let target = lockable_path(path)
+    join2(path_parent(target), ".${path_leaf(target)}.lock")
+}
+
+priv fn path_leaf(path: str) -> str {
+    let end = path.len()
+    loop {
+        if end == 0 || path.byte(end - 1) != 47 { break }
+        end = end - 1
+    }
+    let start = end
+    loop {
+        if start == 0 || path.byte(start - 1) == 47 { break }
+        start = start - 1
+    }
+    path[start..end].clone()
+}
+
+priv fn path_parent(path: str) -> str {
+    let end = path.len()
+    loop {
+        if end == 0 || path.byte(end - 1) != 47 { break }
+        end = end - 1
+    }
+    let start = end
+    loop {
+        if start == 0 || path.byte(start - 1) == 47 { break }
+        start = start - 1
+    }
+    if start == 0 { return "" }
+    if start == 1 && path.byte(0) == 47 { return "/" }
+    path[0..start - 1].clone()
+}
+
+priv fn acquire_file_lock(
+    path: str, kind: std.sys.Fs.Lock.Kind, label: str,
+) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs } {
+    let leaf = path_leaf(path)
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return .Err("cannot lock ${label}: no file name in path ${path}")
+    }
+    let sentinel = sentinel_path(path)
+    let _r = kind_of(sentinel)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(.None) => {},
+        .Ok(.Some(.File)) => {},
+        .Ok(.Some(.Symlink)) => return .Err(
+            "lock sentinel is a symlink, refusing: ${sentinel}"),
+        .Ok(.Some(.Dir)) => return .Err(
+            "lock sentinel is a directory, refusing: ${sentinel}"),
+        .Ok(.Some(.Other)) => return .Err(
+            "lock sentinel is not a regular file (FIFO/device), refusing: ${sentinel}"),
+    }
+    try { .Ok(std.sys.Fs.lock_path(lockable_path(path), kind)?) }
+    catch { _ => .Err("cannot lock ${label}: ${path}") }
+}
+
+priv fn acquire_root_lock(
+    root: str, kind: std.sys.Fs.Lock.Kind,
+) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs } {
+    match acquire_file_lock(root_lock_path(root), kind, "snapshot root") {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+// Ensure the root directory exists, then take its exclusive lock.
+priv fn lock_root_exclusive(root: str) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs } {
+    if root.is_empty() { return .Err("root must not be empty") }
+    let made: Result<bool, str> = try {
+        std.sys.Fs.make_dir_all(root)?
+        .Ok(true)
+    } catch { _ => .Err("cannot create directory ${root}") }
+    match made {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    acquire_root_lock(root, .Exclusive)
 }
 
 // ---------- SHA-256 ----------
@@ -440,11 +603,12 @@ priv fn sidecar_consistent(present: bool, size: u64, sha: str) -> bool {
     size == 0 && sha.is_empty()
 }
 
-// Strict decode: unknown or duplicate fields, non-numeric numbers,
-// non-0/1 booleans, an unknown kind, an invalid name, a parent that
-// does not match the kind, or a malformed/inconsistent checksum field
-// are all refused rather than guessed at. Manifests written before the
-// journal fields existed decode with journal absent.
+// Strict decode: unknown or duplicate fields, non-canonical numbers
+// ('+5', '007'), invalid escapes, non-0/1 booleans, an unknown kind,
+// an invalid name, a parent that does not match the kind, or a
+// malformed/inconsistent checksum field are all refused rather than
+// guessed at. Manifests written before the journal fields existed
+// decode with journal absent.
 pub fn manifest_decode(text: str) -> Result<Manifest, str> {
     let m = Manifest {
         kind: "", name: "", parent: "", source: "", created_ms: 0,
@@ -458,6 +622,9 @@ pub fn manifest_decode(text: str) -> Result<Manifest, str> {
         if line.is_empty() { continue }
         let eq: u64 = try { line.find("=")? } catch { _ => return .Err("bad manifest line: ${line}") }
         let key = line[0..eq]
+        if !valid_escaped(line[eq + 1..line.len()]) {
+            return .Err("bad manifest escaping for ${key}: ${line}")
+        }
         let value = unescape(line[eq + 1..line.len()])
         if seen.contains(key) { return .Err("duplicate manifest field: ${key}") }
         seen.push(key.clone())
@@ -473,8 +640,10 @@ pub fn manifest_decode(text: str) -> Result<Manifest, str> {
         else if key == "journal_sha256" { m.journal_sha256 = value }
         else if key == "created_ms" || key == "db_size" || key == "wal_size"
             || key == "shm_size" || key == "journal_size" {
-            let n: u64 = try { std.num.parse_u64(value)? }
-                catch { _ => return .Err("bad manifest number for ${key}: ${value}") }
+            let n: u64 = match parse_u64_strict(value) {
+                .Some(v) => v,
+                .None => return .Err("bad manifest number for ${key}: ${value}"),
+            }
             if key == "created_ms" { m.created_ms = n }
             else if key == "db_size" { m.db_size = n }
             else if key == "wal_size" { m.wal_size = n }
@@ -541,6 +710,15 @@ pub fn read_manifest(root: str, name: str) -> Result<Manifest, str> needs { std.
         .Ok(_) => return .Err("no snapshot directory: ${dir}"),
     }
     let path = join2(dir, "manifest.txt")
+    // The manifest itself must be a regular file in the directory: a
+    // symlinked manifest would let the binding checks above vouch for
+    // bytes that live (and can change) somewhere else entirely.
+    let _r = regular_or_absent(path, "manifest")
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(false) => return .Err("no manifest for ${name} under ${root}"),
+        .Ok(true) => {},
+    }
     let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err("no manifest for ${name} under ${root}") }
     let m = match manifest_decode(text) {
         .Ok(v) => v,
@@ -561,7 +739,7 @@ priv fn copy_checked(src: str, dst: str) -> Result<bool, str> needs { std.sys.Fs
     } catch { _ => .Err("cannot copy ${src} to ${dst}") }
 }
 
-priv fn create_like(
+priv fn create_like_locked(
     root: str, name: str, kind: str, parent: str, source_db: str, now_ms: u64,
 ) -> Result<Manifest, str> needs { std.sys.Fs } {
     if root.is_empty() { return .Err("root must not be empty") }
@@ -765,13 +943,25 @@ priv fn create_files(
 pub fn snapshot_create(
     root: str, name: str, source_db: str, now_ms: u64,
 ) -> Result<Manifest, str> needs { std.sys.Fs } {
-    create_like(root, name, "snapshot", "", source_db, now_ms)
+    let lock = match lock_root_exclusive(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = create_like_locked(root, name, "snapshot", "", source_db, now_ms)
+    std.sys.Fs.Lock.release(move lock)
+    result
 }
 
 pub fn backup_create(
     root: str, name: str, source_db: str, now_ms: u64,
 ) -> Result<Manifest, str> needs { std.sys.Fs } {
-    create_like(root, name, "backup", "", source_db, now_ms)
+    let lock = match lock_root_exclusive(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = create_like_locked(root, name, "backup", "", source_db, now_ms)
+    std.sys.Fs.Lock.release(move lock)
+    result
 }
 
 // Branch from an existing snapshot/branch/backup: the parent is verified
@@ -780,7 +970,21 @@ pub fn backup_create(
 pub fn branch_create(
     root: str, name: str, parent_name: str, now_ms: u64,
 ) -> Result<Manifest, str> needs { std.sys.Fs } {
-    let report = match verify(root, parent_name) {
+    // Exclusive root lock across parent verification and capture, so
+    // the parent cannot be pruned or deleted between the two.
+    let lock = match lock_root_exclusive(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = branch_create_locked(root, name, parent_name, now_ms)
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+priv fn branch_create_locked(
+    root: str, name: str, parent_name: str, now_ms: u64,
+) -> Result<Manifest, str> needs { std.sys.Fs } {
+    let report = match verify_locked(root, parent_name) {
         .Ok(v) => v,
         .Err(e) => return .Err(e.clone()),
     }
@@ -788,7 +992,7 @@ pub fn branch_create(
         return .Err("parent ${parent_name} failed verification: ${std.text.join(report.problems, "; ")}")
     }
     let parent_db = join2(join2(root, parent_name), "db.sqlite")
-    create_like(root, name, "branch", parent_name, parent_db, now_ms)
+    create_like_locked(root, name, "branch", parent_name, parent_db, now_ms)
 }
 
 // ---------- verify / list / delete / prune ----------
@@ -829,7 +1033,7 @@ priv fn check_file(
     out
 }
 
-pub fn verify(root: str, name: str) -> Result<VerifyReport, str> needs { std.sys.Fs } {
+priv fn verify_locked(root: str, name: str) -> Result<VerifyReport, str> needs { std.sys.Fs } {
     let m = match read_manifest(root, name) {
         .Ok(v) => v,
         .Err(e) => return .Err(e.clone()),
@@ -864,19 +1068,67 @@ pub fn verify(root: str, name: str) -> Result<VerifyReport, str> needs { std.sys
     .Ok(VerifyReport { name: name.clone(), ok: problems.is_empty(), problems: problems })
 }
 
-pub fn list_snapshots(root: str) -> Result<Vec<Manifest>, str> needs { std.sys.Fs } {
-    if !exists(root) { return .Ok(Vec.new<Manifest>()) }
+// Verify under a shared root lock, so a concurrent prune/delete in
+// another process cannot remove files mid-check.
+pub fn verify(root: str, name: str) -> Result<VerifyReport, str> needs { std.sys.Fs } {
+    if !exists(root) { return verify_locked(root, name) }
+    let lock = match acquire_root_lock(root, .Shared) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = verify_locked(root, name)
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+// List every entry under the root. Entries that look like snapshots
+// (valid name) but whose manifest is missing, corrupt, mismatched or
+// not a directory are reported as problems, never silently skipped:
+// a skipped entry would make retention delete the wrong snapshots.
+// Dot entries (staging dirs, the root lock sentinel) are internal and
+// ignored.
+pub fn list_snapshots_detailed(
+    root: str,
+) -> Result<SnapshotListing, str> needs { std.sys.Fs } {
+    if !exists(root) {
+        return .Ok(SnapshotListing {
+            manifests: Vec.new<Manifest>(), problems: Vec.new<str>(),
+        })
+    }
+    let lock = match acquire_root_lock(root, .Shared) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = list_locked(root)
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+priv fn list_locked(root: str) -> Result<SnapshotListing, str> needs { std.sys.Fs } {
+    if !exists(root) {
+        return .Ok(SnapshotListing {
+            manifests: Vec.new<Manifest>(), problems: Vec.new<str>(),
+        })
+    }
     let entries: Vec<std.sys.DirEntry> = try {
         std.sys.Fs.list(root)?
     } catch { _ => return .Err("cannot list ${root}") }
     let out = Vec.new<Manifest>()
+    let problems = Vec.new<str>()
     for entry in entries {
-        if entry.kind != .Dir { continue }
-        if !valid_name(entry.name) { continue }
+        if entry.name.starts_with(".") { continue }
+        if !valid_name(entry.name) {
+            problems.push("${entry.name}: not a valid snapshot name")
+            continue
+        }
+        if entry.kind != .Dir {
+            problems.push("${entry.name}: not a snapshot directory")
+            continue
+        }
         let _r = read_manifest(root, entry.name)
         match move _r {
             .Ok(m) => out.push(m),
-            .Err(_) => {},
+            .Err(e) => problems.push("${entry.name}: ${e}"),
         }
     }
     // Fs.list is sorted by name on the host layer; sort again so the
@@ -896,11 +1148,35 @@ pub fn list_snapshots(root: str) -> Result<Vec<Manifest>, str> needs { std.sys.F
         }
         i = i + 1
     }
-    .Ok(out)
+    .Ok(SnapshotListing { manifests: out, problems: problems })
+}
+
+// Strict listing: any broken entry fails the whole list. Callers that
+// want the good entries plus the problems use list_snapshots_detailed.
+pub fn list_snapshots(root: str) -> Result<Vec<Manifest>, str> needs { std.sys.Fs } {
+    let listing = match list_snapshots_detailed(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !listing.problems.is_empty() {
+        return .Err("broken snapshot entries under ${root}: ${std.text.join(listing.problems, "; ")}")
+    }
+    .Ok(listing.manifests)
 }
 
 pub fn snapshot_delete(root: str, name: str) -> Result<bool, str> needs { std.sys.Fs } {
     if !valid_name(name) { return .Err("invalid name: ${name}") }
+    if !exists(join2(root, name)) { return .Ok(false) }
+    let lock = match lock_root_exclusive(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = delete_locked(root, name)
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+priv fn delete_locked(root: str, name: str) -> Result<bool, str> needs { std.sys.Fs } {
     let dir = join2(root, name)
     if !exists(dir) { return .Ok(false) }
     // Refuse to delete a directory that is not one of ours (read_manifest
@@ -910,21 +1186,98 @@ pub fn snapshot_delete(root: str, name: str) -> Result<bool, str> needs { std.sy
         .Ok(_) => {},
         .Err(e) => return .Err(e.clone()),
     }
+    // Same rail as prune: never orphan a surviving branch. A broken
+    // entry anywhere also refuses, because a branch whose manifest
+    // does not decode could be referencing this parent unseen.
+    // (Prune deletes doomed branches before their parents, so its
+    // internal deletes pass this check once the branch is gone.)
+    let listing = match list_locked(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !listing.problems.is_empty() {
+        return .Err("refusing to delete ${name} with broken snapshot entries under ${root}: ${std.text.join(listing.problems, "; ")}")
+    }
+    for m in listing.manifests {
+        if m.kind == "branch" && m.parent == name && m.name != name {
+            return .Err("refusing to delete ${name}: branch ${m.name} still references it as parent")
+        }
+    }
     try {
         std.sys.Fs.remove_tree(dir)?
         .Ok(true)
     } catch { _ => .Err("cannot delete ${dir}") }
 }
 
+priv fn valid_prune_kind(kind: str) -> bool {
+    kind.is_empty() || kind == "snapshot" || kind == "branch" || kind == "backup"
+}
+
 // Retention: keep the newest `keep` entries of `kind` ("" = all kinds)
-// by created_ms (ties broken by name), delete the rest. Returns the
-// deleted names, oldest first.
+// by created_ms (ties broken by name), delete the rest, under the
+// exclusive root lock. Returns the deleted names, oldest first.
+//
+// Safety rails, all checked before anything is deleted:
+//   * keep == 0 is refused -- deleting everything must go through the
+//     explicit prune_all, never a stray zero.
+//   * an unknown kind is refused (a typo must not look like success).
+//   * a broken manifest anywhere under the root refuses the prune:
+//     retention computed over a partial list deletes the wrong set.
+//   * an entry dated more than 5 minutes after `now_ms` refuses the
+//     prune: a wrong clock must not evict every legitimate backup.
+//   * a snapshot that is still the parent of a surviving branch is
+//     never deleted; the prune refuses and names it. (Deleting the
+//     branch in the same prune is fine.)
+// A failure part-way reports the names already deleted.
 pub fn prune(
-    root: str, kind: str, keep: u64,
+    root: str, kind: str, keep: u64, now_ms: u64,
 ) -> Result<Vec<str>, str> needs { std.sys.Fs } {
-    let all = match list_snapshots(root) {
+    if keep == 0 {
+        return .Err("prune keep=0 would delete every ${kind} entry; use prune_all to delete all explicitly")
+    }
+    prune_inner(root, kind, keep, now_ms)
+}
+
+// Delete every entry of `kind` ("" = all kinds). The explicit,
+// greppable form of prune with keep=0; same safety rails otherwise.
+pub fn prune_all(
+    root: str, kind: str, now_ms: u64,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    prune_inner(root, kind, 0, now_ms)
+}
+
+priv fn prune_inner(
+    root: str, kind: str, keep: u64, now_ms: u64,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if !valid_prune_kind(kind) {
+        return .Err("unknown prune kind: ${kind} (want snapshot, branch, backup or empty for all)")
+    }
+    if !exists(root) { return .Ok(Vec.new<str>()) }
+    let lock = match lock_root_exclusive(root) {
         .Ok(v) => v,
         .Err(e) => return .Err(e.clone()),
+    }
+    let result = prune_locked(root, kind, keep, now_ms)
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+priv fn prune_locked(
+    root: str, kind: str, keep: u64, now_ms: u64,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let listing = match list_locked(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !listing.problems.is_empty() {
+        return .Err("refusing to prune with broken snapshot entries under ${root}: ${std.text.join(listing.problems, "; ")}")
+    }
+    let all = listing.manifests
+    for m in all {
+        // Subtraction form: now_ms near u64 max must not overflow.
+        if m.created_ms > now_ms && m.created_ms - now_ms > 300000 {
+            return .Err("refusing to prune: ${m.name} is dated in the future (created_ms=${m.created_ms}, now_ms=${now_ms}); fix the clock or the manifest first")
+        }
     }
     let picked = Vec.new<Manifest>()
     for m in all {
@@ -951,17 +1304,62 @@ pub fn prune(
     let deleted = Vec.new<str>()
     if picked.len() <= keep { return .Ok(deleted) }
     let excess = picked.len() - keep
+    let doomed = Vec.new<str>()
     let k: u64 = 0
     loop {
         if k >= excess { break }
-        let _r = snapshot_delete(root, picked[k].name)
-        match move _r {
-            .Ok(_) => deleted.push(picked[k].name.clone()),
-            .Err(e) => return .Err(e.clone()),
-        }
+        doomed.push(picked[k].name.clone())
         k = k + 1
     }
-    .Ok(deleted)
+    // A surviving branch must not lose its parent.
+    for m in all {
+        if m.kind == "branch" && !doomed.contains(m.name)
+            && doomed.contains(m.parent) {
+            return .Err("refusing to prune ${m.parent}: branch ${m.name} still references it as parent")
+        }
+    }
+    // Delete children before their parents (a branch can itself be
+    // another branch's parent), oldest first among those free to go;
+    // report oldest first overall. Hand-crafted cyclic parent links
+    // refuse the prune before anything is deleted.
+    let order = Vec.new<str>()
+    let remaining = Vec.new<str>()
+    for name in doomed { remaining.push(name.clone()) }
+    loop {
+        if remaining.is_empty() { break }
+        let picked_name = ""
+        for name in remaining {
+            let referenced = false
+            for m in all {
+                if m.kind == "branch" && m.parent == name
+                    && remaining.contains(m.name) && m.name != name {
+                    referenced = true
+                }
+            }
+            if !referenced { picked_name = name.clone(); break }
+        }
+        if picked_name.is_empty() {
+            return .Err("refusing to prune: cyclic branch parent links among ${std.text.join(remaining, ", ")}")
+        }
+        order.push(picked_name.clone())
+        let kept = Vec.new<str>()
+        for name in remaining {
+            if name != picked_name { kept.push(name.clone()) }
+        }
+        remaining = kept
+    }
+    for name in order {
+        let _r = delete_locked(root, name)
+        match move _r {
+            .Ok(_) => {},
+            .Err(e) => return .Err("prune failed at ${name}: ${e}; already deleted: ${std.text.join(deleted, ", ")}"),
+        }
+        deleted.push(name.clone())
+    }
+    // Report oldest first, regardless of deletion order.
+    let reported = Vec.new<str>()
+    for name in doomed { reported.push(name.clone()) }
+    .Ok(reported)
 }
 
 // ---------- restore ----------
@@ -983,7 +1381,7 @@ pub fn restore(
     if m.journal_present {
         return .Err("${name} claims a -journal in its manifest, not restoring")
     }
-    let report = match verify(root, name) {
+    let report = match verify_locked(root, name) {
         .Ok(v) => v,
         .Err(e) => return .Err(e.clone()),
     }
@@ -992,22 +1390,10 @@ pub fn restore(
     }
     // Alias guard before creating anything: resolve folds `.`/`..` and
     // expands symlinks, so a symlinked target into the backup is caught.
-    let root_resolved = match resolved(root) {
-        .Ok(v) => v,
+    let _r = alias_guard(root, name, target_db)
+    match move _r {
         .Err(e) => return .Err(e.clone()),
-    }
-    let target_resolved = match resolved(target_db) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e.clone()),
-    }
-    let src_db = join2(join2(root, name), "db.sqlite")
-    let src_resolved = match resolved(src_db) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e.clone()),
-    }
-    if target_resolved == root_resolved || target_resolved == src_resolved
-        || std.path.is_under_in(std.path.host_flavor(), target_resolved, root_resolved) {
-        return .Err("target resolves inside the snapshot root, refusing to restore over the backup: ${target_db}")
+        .Ok(_) => {},
     }
     let _r = check_target(target_db, overwrite)
     match move _r {
@@ -1025,19 +1411,53 @@ pub fn restore(
             .Ok(_) => {},
         }
     }
-    // Exclusive advisory lock on the target for the whole swap, so two
-    // restores (or a restore racing another dbtools writer) cannot
-    // interleave their renames.
-    let lock_r: Result<std.sys.Fs.Lock, str> = try {
-        .Ok(std.sys.Fs.lock_path(target_db)?)
-    } catch { _ => .Err("cannot lock target: ${target_db}") }
-    let lock = match lock_r {
+    // Shared root lock first (a concurrent prune/delete in another
+    // process cannot remove the snapshot mid-restore), then the
+    // exclusive target lock for the whole swap, so two restores cannot
+    // interleave their renames. Lock order is always root, then target.
+    let root_lock = match acquire_root_lock(root, .Shared) {
         .Ok(v) => v,
         .Err(e) => return .Err(e.clone()),
     }
+    let lock_r = acquire_file_lock(target_db, .Exclusive, "target")
+    let lock = match lock_r {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Fs.Lock.release(move root_lock)
+            return .Err(e.clone())
+        }
+    }
     let result = restore_locked(root, name, target_db, overwrite, parent)
     std.sys.Fs.Lock.release(move lock)
+    std.sys.Fs.Lock.release(move root_lock)
     result
+}
+
+// The target must not resolve inside the snapshot root or onto the
+// snapshot file itself, through any spelling or symlink. Checked
+// before anything is created and again inside the locked swap (see
+// restore_locked): a parent directory swapped for a symlink into the
+// root between the two checks must not redirect the swap onto the
+// backup it is restoring from.
+priv fn alias_guard(root: str, name: str, target_db: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let root_resolved = match resolved(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let target_resolved = match resolved(target_db) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let src_db = join2(join2(root, name), "db.sqlite")
+    let src_resolved = match resolved(src_db) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if target_resolved == root_resolved || target_resolved == src_resolved
+        || std.path.is_under_in(std.path.host_flavor(), target_resolved, root_resolved) {
+        return .Err("target resolves inside the snapshot root, refusing to restore over the backup: ${target_db}")
+    }
+    .Ok(true)
 }
 
 priv fn check_target(target_db: str, overwrite: bool) -> Result<bool, str> needs { std.sys.Fs } {
@@ -1069,7 +1489,7 @@ priv fn restore_locked(
     if m.journal_present {
         return .Err("${name} claims a -journal in its manifest, not restoring")
     }
-    let report = match verify(root, name) {
+    let report = match verify_locked(root, name) {
         .Ok(v) => v,
         .Err(e) => return .Err(e.clone()),
     }
@@ -1091,6 +1511,29 @@ priv fn restore_locked(
             remove_quiet(stage_db)
             remove_quiet(stage_wal)
             return .Err(e)
+        }
+        .Ok(_) => {},
+    }
+    // Alias guard again, now that staging is done and the swap is
+    // next: the target's parent may have been swapped for a symlink
+    // into the root since the pre-check in restore(). The staged
+    // files live wherever `parent` points now; removing them on
+    // refusal also cleans any that landed inside the root.
+    let _r = alias_guard(root, name, target_db)
+    match move _r {
+        .Err(e) => {
+            remove_quiet(stage_db)
+            remove_quiet(stage_wal)
+            return .Err(e.clone())
+        }
+        .Ok(_) => {},
+    }
+    let _r = check_target(target_db, overwrite)
+    match move _r {
+        .Err(e) => {
+            remove_quiet(stage_db)
+            remove_quiet(stage_wal)
+            return .Err(e.clone())
         }
         .Ok(_) => {},
     }

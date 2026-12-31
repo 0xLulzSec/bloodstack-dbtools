@@ -2,17 +2,52 @@ namespace bloodstack_dbtools
 
 // Migration ledger: which migrations have been applied to a database,
 // with the SHA-256 of each migration's SQL so edited-after-apply drift
-// is detectable. The ledger is a plain text file (one tab-separated,
-// checksummed record per line) that lives next to the database or
-// wherever the caller keeps it; every change rewrites it atomically.
+// is detectable. The ledger is a plain text, append-only event log
+// (one tab-separated, checksummed record per line) that lives next to
+// the database or wherever the caller keeps it; every change rewrites
+// it atomically under an exclusive cross-process lock, after reloading
+// it from disk, so two processes recording at once cannot lose each
+// other's entries.
 //
-// Record format:
-//     version \t name \t sha256(sql) \t applied_ms \t #sha256(fields)
+// Event format:
+//     kind \t version \t name \t sha256(sql) \t ms \t #sha256(fields)
+// kind is started | applied | rolled_back | aborted. Lines written by
+// older versions (no kind field) replay as applied events. A line
+// whose trailing checksum does not match, a malformed field, a
+// timestamp that goes backwards, or an impossible transition (gap,
+// duplicate, rollback of a non-top version, commit without a matching
+// start) makes opening fail rather than guess. Rollback appends a
+// rolled_back event; history is never erased.
 //
-// A line whose trailing checksum does not match is corruption and
-// opening the ledger fails rather than guessing. Recording the same
-// version twice is refused: with identical SQL it is a duplicate, with
-// different SQL it is drift, and both are reported distinctly.
+// Honest limit: the per-line checksum is unkeyed SHA-256. It detects
+// corruption, torn writes and hand edits, and the monotonic
+// timestamps plus transition rules stop verbatim replay of old lines,
+// but a writer who can rewrite the whole file can recompute
+// checksums and forge a consistent history, and replacing the file
+// with an older copy rewinds it. Authenticity against that writer
+// needs a keyed MAC or an external anchor, which this format does
+// not claim. Owner decision (2026-12-31): keep the checksum
+// unkeyed for now; HMAC is not introduced silently -- it waits for
+// an explicit key-management design.
+//
+// Transactional apply protocol. This package does not execute SQL (no
+// driver, no FFI), so the ledger cannot commit in the database's own
+// transaction; instead it makes the crash window explicit and
+// recoverable:
+//
+//     ledger.begin_apply(migration, now)   // intent durable on disk
+//     <run migration SQL in a DB transaction and commit it>
+//     ledger.commit_apply(migration, now)  // applied event durable
+//
+// A crash after begin_apply leaves a pending intent: reopening shows
+// it via `intent`, pending()/record() of anything else refuse, and
+// the caller resolves it explicitly -- commit_apply if the SQL
+// transaction committed, abort_apply if it did not. A migration is
+// therefore never silently repeated or silently skipped: the worst
+// case is a visible intent a human or recovery routine must resolve
+// against the database. `record()` remains as the one-step form for
+// callers whose SQL is idempotent; it also completes a matching
+// pending intent.
 
 pub struct Migration {
     pub version: u64
@@ -27,59 +62,269 @@ pub struct LedgerEntry {
     pub applied_ms: u64
 }
 
+pub struct LedgerEvent {
+    pub kind: str
+    pub version: u64
+    pub name: str
+    pub checksum: str
+    pub ms: u64
+}
+
 pub struct Ledger {
     pub path: str
     pub entries: Vec<LedgerEntry>
+    pub history: Vec<LedgerEvent>
+    pub intent: Option<LedgerEntry>
 }
 
-priv fn ledger_line(e: LedgerEntry) -> str {
-    let body = "${e.version}\t${escape(e.name)}\t${e.checksum}\t${e.applied_ms}"
+priv fn empty_ledger(path: str) -> Ledger {
+    Ledger {
+        path: path.clone(), entries: Vec.new<LedgerEntry>(),
+        history: Vec.new<LedgerEvent>(), intent: .None,
+    }
+}
+
+priv fn event_line(e: LedgerEvent) -> str {
+    let body = "${e.kind}\t${e.version}\t${escape(e.name)}\t${e.checksum}\t${e.ms}"
     "${body}\t#${sha256_hex_str(body)}\n"
 }
 
-priv fn ledger_parse(text: str) -> Result<Vec<LedgerEntry>, str> {
-    let out = Vec.new<LedgerEntry>()
+// Replay the event log into applied entries + pending intent,
+// validating every field and transition. Any inconsistency is
+// corruption and fails the whole open.
+priv fn ledger_parse(text: str) -> Result<Ledger, str> {
+    let ledger = empty_ledger("")
     for line in text.lines() {
-        if line.is_empty() { continue }
+        if line.is_empty() { return .Err("corrupt ledger: blank line") }
         let parts = line.split("\t")
-        if parts.len() != 5 { return .Err("corrupt ledger line: ${line}") }
-        let body = std.text.join(parts.slice(0, 4), "\t")
-        if parts[4] != "#${sha256_hex_str(body)}" {
+        let kind = "applied"
+        let fields = parts.clone()
+        if parts.len() == 6 {
+            kind = parts[0].clone()
+            fields = parts.slice(1, 6)
+            if kind != "started" && kind != "applied"
+                && kind != "rolled_back" && kind != "aborted" {
+                return .Err("unknown ledger event kind: ${kind}")
+            }
+        } else if parts.len() != 5 {
+            return .Err("corrupt ledger line: ${line}")
+        }
+        let body = std.text.join(parts.slice(0, parts.len() - 1), "\t")
+        if parts[parts.len() - 1] != "#${sha256_hex_str(body)}" {
             return .Err("ledger checksum mismatch (corrupt or edited): ${line}")
         }
-        let version: u64 = try { std.num.parse_u64(parts[0])? } catch { _ => return .Err("bad version in ledger line: ${line}") }
-        for existing in out {
-            if existing.version == version {
-                return .Err("duplicate version ${version} in ledger")
-            }
+        let version = match parse_u64_strict(fields[0]) {
+            .Some(v) => v,
+            .None => return .Err("bad version in ledger line: ${line}"),
         }
-        out.push(LedgerEntry {
-            version: version,
-            name: unescape(parts[1]),
-            checksum: parts[2].clone(),
-            applied_ms: num(parts[3]),
-        })
+        if version == 0 { return .Err("ledger version must be >= 1: ${line}") }
+        if !valid_escaped(fields[1]) {
+            return .Err("bad name escaping in ledger line: ${line}")
+        }
+        let name = unescape(fields[1])
+        if name.is_empty() { return .Err("empty migration name in ledger line: ${line}") }
+        if !is_hex64(fields[2]) {
+            return .Err("bad checksum format in ledger line: ${line}")
+        }
+        let ms = match parse_u64_strict(fields[3]) {
+            .Some(v) => v,
+            .None => return .Err("bad timestamp in ledger line: ${line}"),
+        }
+        let event = LedgerEvent {
+            kind: kind.clone(), version: version, name: name.clone(),
+            checksum: fields[2].clone(), ms: ms,
+        }
+        let applied = ledger.apply_event(move event)
+        match applied {
+            .Err(e) => return .Err(e),
+            .Ok(_) => {},
+        }
     }
-    .Ok(out)
+    .Ok(ledger)
 }
 
-// Open (or start) the ledger at `path`. An empty path gives a volatile
-// in-memory ledger that never touches disk.
+// Validate one event against current state and fold it in. Shared by
+// replay and by live mutations, so the rules can never drift apart.
+priv fn Ledger.apply_event(mut l: Ledger, move event: LedgerEvent) -> Result<bool, str> {
+    // Timestamps never go backwards. Besides keeping the audit trail
+    // honest, this is what stops replay forgery: an old line copied
+    // verbatim to the end of the file (its checksum still verifies)
+    // carries its old ms and is refused. A caller whose clock steps
+    // backwards gets a clear error instead of a silently backdated
+    // record; equal timestamps are fine.
+    if !l.history.is_empty() && event.ms < l.history[l.history.len() - 1].ms {
+        return .Err("ledger event timestamp ${event.ms} goes backwards (previous event at ${l.history[l.history.len() - 1].ms}); refusing backdated or replayed record")
+    }
+    let top = l.current_version()
+    // top + 1 below must never overflow: a crafted ledger whose top
+    // version is u64 max is corruption to refuse, not a trap.
+    if top == 18446744073709551615
+        && (event.kind == "started" || event.kind == "applied")
+        && !l.is_applied(event.version) {
+        return .Err("migration ${event.version} cannot follow version ${top}: version space exhausted")
+    }
+    if event.kind == "started" {
+        if l.intent.is_some() {
+            return .Err("ledger has two pending intents (versions ${l.intent_version()} and ${event.version})")
+        }
+        if l.is_applied(event.version) {
+            return .Err("migration ${event.version} started after being applied")
+        }
+        if !l.entries.is_empty() && event.version != top + 1 {
+            return .Err("migration ${event.version} started out of order (expected ${top + 1})")
+        }
+        for e in l.entries {
+            if e.name == event.name {
+                return .Err("migration name already applied at version ${e.version}: ${event.name}")
+            }
+        }
+        l.intent = .Some(LedgerEntry {
+            version: event.version, name: event.name.clone(),
+            checksum: event.checksum.clone(), applied_ms: event.ms,
+        })
+    } else if event.kind == "applied" {
+        match l.intent {
+            .Some(intent) => {
+                if intent.version != event.version || intent.name != event.name
+                    || intent.checksum != event.checksum {
+                    return .Err("migration ${event.version} applied does not match pending intent ${intent.version} (${intent.name})")
+                }
+                l.intent = .None
+            }
+            .None => {
+                if l.is_applied(event.version) {
+                    return .Err("duplicate version ${event.version} in ledger")
+                }
+                if !l.entries.is_empty() && event.version != top + 1 {
+                    return .Err("migration ${event.version} applied out of order (expected ${top + 1})")
+                }
+                for e in l.entries {
+                    if e.name == event.name {
+                        return .Err("migration name already applied at version ${e.version}: ${event.name}")
+                    }
+                }
+            }
+        }
+        l.entries.push(LedgerEntry {
+            version: event.version, name: event.name.clone(),
+            checksum: event.checksum.clone(), applied_ms: event.ms,
+        })
+    } else if event.kind == "aborted" {
+        match l.intent {
+            .Some(intent) => {
+                if intent.version != event.version || intent.name != event.name
+                    || intent.checksum != event.checksum {
+                    return .Err("migration ${event.version} aborted does not match pending intent ${intent.version}")
+                }
+                l.intent = .None
+            }
+            .None => return .Err("migration ${event.version} aborted with no pending intent"),
+        }
+    } else if event.kind == "rolled_back" {
+        if l.intent.is_some() {
+            return .Err("migration ${event.version} rolled back while intent ${l.intent_version()} is pending")
+        }
+        if event.version != top {
+            return .Err("migration ${event.version} rolled back but top applied version is ${top}")
+        }
+        let kept = Vec.new<LedgerEntry>()
+        for e in l.entries {
+            if e.version == event.version {
+                if e.name != event.name || e.checksum != event.checksum {
+                    return .Err("migration ${event.version} rollback does not match applied record")
+                }
+            } else {
+                kept.push(e.clone())
+            }
+        }
+        l.entries = kept
+    } else {
+        return .Err("unknown ledger event kind: ${event.kind}")
+    }
+    l.history.push(event)
+    .Ok(true)
+}
+
+priv fn Ledger.intent_version(l: Ledger) -> u64 {
+    match l.intent {
+        .Some(intent) => intent.version,
+        .None => 0,
+    }
+}
+
+// Open an existing ledger. A missing file is an error, so a typo'd
+// path cannot make every migration look pending; use open_or_create
+// when starting a new ledger is intended.
 pub fn Ledger.open(path: str) -> Result<Ledger, str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err("ledger path must not be empty (use open_or_create(\"\") for an in-memory ledger)")
+    }
+    if !exists(path) {
+        return .Err("ledger does not exist: ${path} (use open_or_create to start one)")
+    }
+    ledger_read(path)
+}
+
+// Open the ledger at `path`, starting a new one if none exists yet.
+// An empty path gives a volatile in-memory ledger that never touches
+// disk.
+pub fn Ledger.open_or_create(path: str) -> Result<Ledger, str> needs { std.sys.Fs } {
     if path.is_empty() || !exists(path) {
-        return .Ok(Ledger { path: path.clone(), entries: Vec.new<LedgerEntry>() })
+        return .Ok(empty_ledger(path))
+    }
+    ledger_read(path)
+}
+
+priv fn ledger_read(path: str) -> Result<Ledger, str> needs { std.sys.Fs } {
+    let _r = regular_or_absent(path, "ledger")
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(false) => return .Err("ledger does not exist: ${path}"),
+        .Ok(true) => {},
     }
     let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err("cannot read ledger ${path}") }
     match ledger_parse(text) {
-        .Ok(entries) => .Ok(Ledger { path: path.clone(), entries: entries }),
+        .Ok(ledger) => {
+            ledger.path = path.clone()
+            .Ok(ledger)
+        }
         .Err(e) => .Err(e),
     }
 }
 
 priv fn Ledger.save(l: Ledger) -> Result<bool, str> needs { std.sys.Fs } {
     if l.path.is_empty() { return .Ok(true) }
+    // Refuse to persist a hand-assembled state whose entries do not
+    // match its history: saving history alone would silently drop them.
     let out = ""
-    for e in l.entries { out.push(ledger_line(e)) }
+    for e in l.history { out.push(event_line(e)) }
+    match ledger_parse(out) {
+        .Err(e) => return .Err("refusing to save inconsistent ledger: ${e}"),
+        .Ok(replayed) => {
+            if replayed.entries.len() != l.entries.len()
+                || replayed.intent_version() != l.intent_version() {
+                return .Err("refusing to save ledger whose entries do not match its history")
+            }
+        }
+    }
+    let _r = regular_or_absent(l.path, "ledger")
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    try {
+        std.sys.Fs.write_atomic(l.path, std.bytes.of_str(out))?
+        .Ok(true)
+    } catch { _ => .Err("cannot write ledger ${l.path}") }
+}
+
+// Exclusive cross-process lock on the ledger file (sentinel beside
+// it), creating the parent directory first. In-memory ledgers need
+// no lock. Callers reload from disk while holding it.
+priv fn acquire_ledger_lock(
+    l: Ledger,
+) -> Result<Option<std.sys.Fs.Lock>, str> needs { std.sys.Fs } {
+    if l.path.is_empty() { return .Ok(.None) }
     let parent: str = try { std.path.parent(l.path)? } catch { _ => "" }
     if !parent.is_empty() && !exists(parent) {
         let made: Result<bool, str> = try {
@@ -87,14 +332,40 @@ priv fn Ledger.save(l: Ledger) -> Result<bool, str> needs { std.sys.Fs } {
             .Ok(true)
         } catch { _ => .Err("cannot create directory ${parent}") }
         match made {
-            .Err(e) => return .Err(e),
+            .Err(e) => return .Err(e.clone()),
             .Ok(_) => {},
         }
     }
-    try {
-        std.sys.Fs.write_atomic(l.path, std.bytes.of_str(out))?
-        .Ok(true)
-    } catch { _ => .Err("cannot write ledger ${l.path}") }
+    match acquire_file_lock(l.path, .Exclusive, "ledger") {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+priv fn release_ledger_lock(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move lock {
+        .Some(v) => std.sys.Fs.Lock.release(move v),
+        .None => {},
+    }
+}
+
+// Reload state from disk (under the lock) so a stale in-memory copy
+// can never overwrite another process's records. A ledger file that
+// vanished after having history is an error, not a fresh start.
+priv fn Ledger.reload(mut l: Ledger) -> Result<bool, str> needs { std.sys.Fs } {
+    if l.path.is_empty() { return .Ok(true) }
+    if !exists(l.path) {
+        if l.history.is_empty() { return .Ok(true) }
+        return .Err("ledger file disappeared: ${l.path}")
+    }
+    let fresh = match ledger_read(l.path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    l.entries = fresh.entries
+    l.history = fresh.history
+    l.intent = fresh.intent
+    .Ok(true)
 }
 
 pub fn Ledger.is_applied(l: Ledger, version: u64) -> bool {
@@ -119,19 +390,27 @@ pub fn Ledger.find(l: Ledger, version: u64) -> Option<LedgerEntry> {
     .None
 }
 
-// Record a migration as applied. Refuses version 0, a duplicate
-// version, a duplicate name, and — distinctly — the same version with
-// different SQL (drift). The entry is persisted before it is kept in
-// memory, so a failed write leaves the ledger unchanged.
-pub fn Ledger.record(
-    mut l: Ledger, migration: Migration, now_ms: u64,
-) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
+// The pending (started, not yet committed/aborted) intent, if any.
+pub fn Ledger.pending_intent(l: Ledger) -> Option<LedgerEntry> {
+    match l.intent {
+        .Some(intent) => .Some(intent.clone()),
+        .None => .None,
+    }
+}
+
+priv fn check_migration(migration: Migration) -> Result<str, str> {
     if migration.version == 0 { return .Err("migration version must be >= 1") }
     if migration.name.is_empty() { return .Err("migration name must not be empty") }
-    let checksum = sha256_hex_str(migration.sql)
+    .Ok(sha256_hex_str(migration.sql))
+}
+
+// Distinct duplicate/drift diagnosis against applied entries.
+priv fn Ledger.check_not_applied(
+    l: Ledger, migration: Migration, checksum: str,
+) -> Result<bool, str> {
     for e in l.entries {
         if e.version == migration.version {
-            if e.checksum == checksum {
+            if e.checksum == checksum && e.name == migration.name {
                 return .Err("migration ${migration.version} (${e.name}) is already applied")
             }
             return .Err("migration ${migration.version} drift: applied checksum ${e.checksum} != current ${checksum}")
@@ -140,56 +419,397 @@ pub fn Ledger.record(
             return .Err("migration name already applied at version ${e.version}: ${migration.name}")
         }
     }
-    let entry = LedgerEntry {
-        version: migration.version,
-        name: migration.name.clone(),
-        checksum: checksum,
-        applied_ms: now_ms,
-    }
-    let next = Ledger { path: l.path.clone(), entries: l.entries.clone() }
-    next.entries.push(entry.clone())
-    match next.save() {
-        .Err(e) => return .Err(e),
-        .Ok(_) => {},
-    }
-    l.entries = next.entries
-    .Ok(entry)
-}
-
-// Remove a version from the ledger (after rolling it back). Returns
-// false when the version was not applied.
-pub fn Ledger.record_rollback(
-    mut l: Ledger, version: u64,
-) -> Result<bool, str> needs { std.sys.Fs } {
-    if !l.is_applied(version) { return .Ok(false) }
-    let kept = Vec.new<LedgerEntry>()
-    for e in l.entries {
-        if e.version != version { kept.push(e.clone()) }
-    }
-    let next = Ledger { path: l.path.clone(), entries: kept }
-    match next.save() {
-        .Err(e) => return .Err(e),
-        .Ok(_) => {},
-    }
-    l.entries = next.entries
     .Ok(true)
 }
 
-// Migrations from `all` that have not been applied yet, in the order
-// given (callers pass them sorted by version).
-pub fn Ledger.pending(l: Ledger, all: Vec<Migration>) -> Vec<Migration> {
+// Phase 1 of transactional apply: durably record the intent to apply
+// `migration`, before its SQL runs. Idempotent for the same migration
+// (a crash-and-retry of begin is safe); a different pending intent,
+// an already-applied version, or an out-of-order version is refused.
+pub fn Ledger.begin_apply(
+    mut l: Ledger, migration: Migration, now_ms: u64,
+) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
+    let checksum = match check_migration(migration) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let lock = match acquire_ledger_lock(l) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = l.begin_apply_locked(migration, checksum, now_ms)
+    release_ledger_lock(move lock)
+    result
+}
+
+priv fn Ledger.begin_apply_locked(
+    mut l: Ledger, migration: Migration, checksum: str, now_ms: u64,
+) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
+    let _r = l.reload()
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    match l.intent {
+        .Some(intent) => {
+            if intent.version == migration.version && intent.name == migration.name
+                && intent.checksum == checksum {
+                return .Ok(intent.clone())
+            }
+            return .Err("migration ${intent.version} (${intent.name}) has a pending intent; commit or abort it before starting ${migration.version}")
+        }
+        .None => {},
+    }
+    let _r = l.check_not_applied(migration, checksum)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    let event = LedgerEvent {
+        kind: "started", version: migration.version,
+        name: migration.name.clone(), checksum: checksum.clone(), ms: now_ms,
+    }
+    let _r = l.apply_event(move event)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    let _r = l.save()
+    match move _r {
+        .Err(e) => {
+            let _ = l.reload()
+            return .Err(e.clone())
+        }
+        .Ok(_) => {},
+    }
+    .Ok(LedgerEntry {
+        version: migration.version, name: migration.name.clone(),
+        checksum: checksum.clone(), applied_ms: now_ms,
+    })
+}
+
+// Phase 2: the SQL transaction committed; durably mark applied.
+// Idempotent if already applied with identical SQL (crash after
+// commit, before the caller saw success).
+pub fn Ledger.commit_apply(
+    mut l: Ledger, migration: Migration, now_ms: u64,
+) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
+    let checksum = match check_migration(migration) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let lock = match acquire_ledger_lock(l) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = l.commit_apply_locked(migration, checksum, now_ms)
+    release_ledger_lock(move lock)
+    result
+}
+
+priv fn Ledger.commit_apply_locked(
+    mut l: Ledger, migration: Migration, checksum: str, now_ms: u64,
+) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
+    let _r = l.reload()
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    match l.find(migration.version) {
+        .Some(existing) => {
+            if existing.checksum == checksum && existing.name == migration.name {
+                return .Ok(existing)
+            }
+            return .Err("migration ${migration.version} drift: applied checksum ${existing.checksum} != current ${checksum}")
+        }
+        .None => {},
+    }
+    match l.intent {
+        .Some(intent) => {
+            if intent.version != migration.version || intent.name != migration.name
+                || intent.checksum != checksum {
+                return .Err("pending intent is migration ${intent.version} (${intent.name}), cannot commit ${migration.version}")
+            }
+        }
+        .None => return .Err("no pending intent for migration ${migration.version}; call begin_apply before running its SQL"),
+    }
+    let event = LedgerEvent {
+        kind: "applied", version: migration.version,
+        name: migration.name.clone(), checksum: checksum.clone(), ms: now_ms,
+    }
+    let _r = l.apply_event(move event)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    let _r = l.save()
+    match move _r {
+        .Err(e) => {
+            let _ = l.reload()
+            return .Err(e.clone())
+        }
+        .Ok(_) => {},
+    }
+    .Ok(LedgerEntry {
+        version: migration.version, name: migration.name.clone(),
+        checksum: checksum.clone(), applied_ms: now_ms,
+    })
+}
+
+// Resolve a pending intent whose SQL transaction did not commit.
+// Returns false when there is no intent for `version`.
+pub fn Ledger.abort_apply(
+    mut l: Ledger, version: u64, now_ms: u64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let lock = match acquire_ledger_lock(l) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = l.abort_apply_locked(version, now_ms)
+    release_ledger_lock(move lock)
+    result
+}
+
+priv fn Ledger.abort_apply_locked(
+    mut l: Ledger, version: u64, now_ms: u64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let _r = l.reload()
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    let intent = match l.intent {
+        .Some(v) => v,
+        .None => return .Ok(false),
+    }
+    if intent.version != version {
+        return .Err("pending intent is migration ${intent.version} (${intent.name}), cannot abort ${version}")
+    }
+    let event = LedgerEvent {
+        kind: "aborted", version: intent.version, name: intent.name.clone(),
+        checksum: intent.checksum.clone(), ms: now_ms,
+    }
+    let _r = l.apply_event(move event)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    let _r = l.save()
+    match move _r {
+        .Err(e) => {
+            let _ = l.reload()
+            return .Err(e.clone())
+        }
+        .Ok(_) => {},
+    }
+    .Ok(true)
+}
+
+// One-step record for idempotent SQL, or to complete a matching
+// pending intent. Refuses version 0, a duplicate version, a duplicate
+// name, drift, an out-of-order/gap version, and any other pending
+// intent. Prefer begin_apply/commit_apply around real DDL.
+pub fn Ledger.record(
+    mut l: Ledger, migration: Migration, now_ms: u64,
+) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
+    let checksum = match check_migration(migration) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let lock = match acquire_ledger_lock(l) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = l.record_locked(migration, checksum, now_ms)
+    release_ledger_lock(move lock)
+    result
+}
+
+priv fn Ledger.record_locked(
+    mut l: Ledger, migration: Migration, checksum: str, now_ms: u64,
+) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
+    let _r = l.reload()
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    match l.intent {
+        .Some(intent) => {
+            if intent.version != migration.version || intent.name != migration.name
+                || intent.checksum != checksum {
+                return .Err("migration ${intent.version} (${intent.name}) has a pending intent; commit or abort it before recording ${migration.version}")
+            }
+        }
+        .None => {},
+    }
+    let _r = l.check_not_applied(migration, checksum)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    let event = LedgerEvent {
+        kind: "applied", version: migration.version,
+        name: migration.name.clone(), checksum: checksum.clone(), ms: now_ms,
+    }
+    let _r = l.apply_event(move event)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    let _r = l.save()
+    match move _r {
+        .Err(e) => {
+            let _ = l.reload()
+            return .Err(e.clone())
+        }
+        .Ok(_) => {},
+    }
+    .Ok(LedgerEntry {
+        version: migration.version, name: migration.name.clone(),
+        checksum: checksum.clone(), applied_ms: now_ms,
+    })
+}
+
+// Record the rollback of the top applied version (after its down
+// migration ran). Rolling back a non-top version is refused -- later
+// migrations may depend on it -- and the audit history keeps both the
+// applied and rolled_back events. Returns false when the version was
+// not applied.
+pub fn Ledger.record_rollback(
+    mut l: Ledger, version: u64, now_ms: u64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let lock = match acquire_ledger_lock(l) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = l.record_rollback_locked(version, now_ms)
+    release_ledger_lock(move lock)
+    result
+}
+
+priv fn Ledger.record_rollback_locked(
+    mut l: Ledger, version: u64, now_ms: u64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let _r = l.reload()
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    if l.intent.is_some() {
+        return .Err("migration ${l.intent_version()} has a pending intent; commit or abort it before rollback")
+    }
+    let entry = match l.find(version) {
+        .Some(v) => v,
+        .None => return .Ok(false),
+    }
+    let top = l.current_version()
+    if version != top {
+        return .Err("cannot roll back migration ${version}: top applied version is ${top} (roll back in reverse order)")
+    }
+    let event = LedgerEvent {
+        kind: "rolled_back", version: entry.version, name: entry.name.clone(),
+        checksum: entry.checksum.clone(), ms: now_ms,
+    }
+    let _r = l.apply_event(move event)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    let _r = l.save()
+    match move _r {
+        .Err(e) => {
+            let _ = l.reload()
+            return .Err(e.clone())
+        }
+        .Ok(_) => {},
+    }
+    .Ok(true)
+}
+
+// Validate a shipped migration set: versions >= 1, names non-empty,
+// no duplicate version or name, strictly ascending and contiguous
+// (no gaps). The set is expected to be the full history from
+// version 1; pending()/verify_against() enforce that on top.
+pub fn validate_migrations(all: Vec<Migration>) -> Result<bool, str> {
+    let i: u64 = 0
+    loop {
+        if i >= all.len() { break }
+        let m = all[i]
+        if m.version == 0 { return .Err("migration version must be >= 1: ${m.name}") }
+        if m.name.is_empty() { return .Err("migration ${m.version} name must not be empty") }
+        if i > 0 {
+            let prev = all[i - 1]
+            if m.version == prev.version {
+                return .Err("duplicate migration version ${m.version} in set")
+            }
+            if m.version < prev.version {
+                return .Err("migration set is not sorted by version (${prev.version} before ${m.version})")
+            }
+            if m.version != prev.version + 1 {
+                return .Err("migration set has a gap: version ${prev.version + 1} is missing")
+            }
+        }
+        let j: u64 = 0
+        loop {
+            if j >= i { break }
+            if all[j].name == m.name {
+                return .Err("duplicate migration name in set: ${m.name}")
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    .Ok(true)
+}
+
+// Migrations from the full shipped set `all` that have not been
+// applied yet, in version order. The set is validated (sorted,
+// contiguous from version 1, unique), a pending intent blocks, and
+// drift/unknown applied versions block: applying on top of a drifted
+// base is never the right answer.
+pub fn Ledger.pending(
+    l: Ledger, all: Vec<Migration>,
+) -> Result<Vec<Migration>, str> {
+    let _r = validate_migrations(all)
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    if !all.is_empty() && all[0].version != 1 {
+        return .Err("migration set must start at version 1 (starts at ${all[0].version}); pass the full history")
+    }
+    if l.intent.is_some() {
+        return .Err("migration ${l.intent_version()} has a pending intent; commit or abort it before computing pending")
+    }
+    let problems = l.verify_against(all)
+    if !problems.is_empty() {
+        return .Err("ledger does not match migration set: ${std.text.join(problems, "; ")}")
+    }
     let out = Vec.new<Migration>()
     for m in all {
         if !l.is_applied(m.version) { out.push(m.clone()) }
     }
-    out
+    .Ok(out)
 }
 
 // Cross-check the ledger against the migration set the code ships:
-// applied-but-unknown versions and checksum drift are problems.
-// Returns the problem list; empty means clean.
+// set-shape problems, a pending intent, applied-but-unknown versions,
+// renames and checksum drift are all problems. Returns the problem
+// list; empty means clean.
 pub fn Ledger.verify_against(l: Ledger, all: Vec<Migration>) -> Vec<str> {
     let problems = Vec.new<str>()
+    let _r = validate_migrations(all)
+    match move _r {
+        .Err(e) => problems.push(e.clone()),
+        .Ok(_) => {},
+    }
+    if !all.is_empty() && all[0].version != 1 {
+        problems.push("migration set must start at version 1 (starts at ${all[0].version})")
+    }
+    match l.intent {
+        .Some(intent) => problems.push("migration ${intent.version} (${intent.name}) has a pending intent (started, not committed or aborted)"),
+        .None => {},
+    }
     for e in l.entries {
         let found = false
         for m in all {

@@ -57,7 +57,11 @@ priv fn leftover_count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoE
     let entries = std.sys.Fs.list(dir)?
     let n: u64 = 0
     for entry in entries {
-        if entry.name.starts_with(".dbtools-") || entry.name.starts_with(".tmp-") {
+        // The root lock sentinel (.dbtools-root.lock) is permanent by
+        // design, like the restore target lock; staging/rollback
+        // leftovers are not.
+        if (entry.name.starts_with(".dbtools-") && entry.name != ".dbtools-root.lock")
+            || entry.name.starts_with(".tmp-") {
             n = n + 1
         }
     }
@@ -78,6 +82,30 @@ priv fn ok_manifest(move r: Result<Manifest, str>) -> Manifest {
                 db_size: 0, db_sha256: "", wal_present: false, wal_size: 0,
                 wal_sha256: "", shm_present: false, shm_size: 0, shm_sha256: "",
                 journal_present: false, journal_size: 0, journal_sha256: "",
+            }
+        }
+    }
+}
+
+priv fn ok_schema(move r: Result<Vec<SchemaObject>, str>) -> Vec<SchemaObject> {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert e == "unreachable"
+            Vec.new<SchemaObject>()
+        }
+    }
+}
+
+priv fn ok_diff(move r: Result<SchemaDiff, str>) -> SchemaDiff {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert e == "unreachable"
+            SchemaDiff {
+                added: Vec.new<SchemaObject>(),
+                removed: Vec.new<SchemaObject>(),
+                changed: Vec.new<SchemaChange>(),
             }
         }
     }
@@ -251,7 +279,7 @@ test "list, delete and prune by retention" {
         assert listed[0].name == "b1"
         assert listed[3].name == "s1"
         // Keep newest 2 backups; the snapshot is untouched.
-        let deleted = match prune(root, "backup", 2) { .Ok(v) => v, .Err(_) => Vec.new<str>() }
+        let deleted = match prune(root, "backup", 2, 10000) { .Ok(v) => v, .Err(_) => Vec.new<str>() }
         assert deleted.len() == 1
         assert deleted[0] == "b1"
         let after = match list_snapshots(root) { .Ok(v) => v, .Err(_) => Vec.new<Manifest>() }
@@ -284,9 +312,9 @@ test "ledger records, persists, and detects duplicate and drift" {
         let tmp = std.test.TempDir.with_prefix("dbtools-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let path = tmp.join("migrations.ledger")?
-        let ledger = match Ledger.open(path) {
+        let ledger = match Ledger.open_or_create(path) {
             .Ok(v) => v,
-            .Err(_) => Ledger { path: "", entries: Vec.new<LedgerEntry>() },
+            .Err(_) => empty_ledger(""),
         }
         let m1 = Migration { version: 1, name: "create_users", sql: "CREATE TABLE users (id INTEGER);" }
         let m2 = Migration { version: 2, name: "add_email", sql: "ALTER TABLE users ADD COLUMN email TEXT;" }
@@ -305,7 +333,7 @@ test "ledger records, persists, and detects duplicate and drift" {
         // Reopen from disk.
         let reopened = match Ledger.open(path) {
             .Ok(v) => v,
-            .Err(_) => Ledger { path: "", entries: Vec.new<LedgerEntry>() },
+            .Err(_) => empty_ledger(""),
         }
         assert reopened.entries.len() == 2
         assert reopened.entries[0].checksum == sha256_hex_str(m1.sql)
@@ -315,13 +343,16 @@ test "ledger records, persists, and detects duplicate and drift" {
         all.push(m1.clone())
         all.push(m2.clone())
         all.push(m3)
-        let pending = reopened.pending(all)
+        let pending = match reopened.pending(all) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<Migration>(),
+        }
         assert pending.len() == 1
         assert pending[0].version == 3
         assert reopened.verify_against(all).is_empty()
         // Rollback.
-        assert reopened.record_rollback(2) is .Ok(true)
-        assert reopened.record_rollback(2) is .Ok(false)
+        assert reopened.record_rollback(2, 3000) is .Ok(true)
+        assert reopened.record_rollback(2, 3000) is .Ok(false)
         assert reopened.current_version() == 1
     }
 }
@@ -331,9 +362,9 @@ test "ledger detects tampered file and unknown applied migration" {
         let tmp = std.test.TempDir.with_prefix("dbtools-")?
         defer std.test.TempDir.close_quiet(move tmp)
         let path = tmp.join("migrations.ledger")?
-        let ledger = match Ledger.open(path) {
+        let ledger = match Ledger.open_or_create(path) {
             .Ok(v) => v,
-            .Err(_) => Ledger { path: "", entries: Vec.new<LedgerEntry>() },
+            .Err(_) => empty_ledger(""),
         }
         let m1 = Migration { version: 1, name: "create_users", sql: "CREATE TABLE users (id INTEGER);" }
         assert ledger.record(m1, 1000) is .Ok(_)
@@ -350,7 +381,7 @@ test "ledger detects tampered file and unknown applied migration" {
 test "schema diff added removed changed with columns" {
     let before = "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\nCREATE TABLE posts (id INTEGER, title TEXT);\nCREATE INDEX idx_posts_title ON posts(title);\n"
     let after = "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT);\nCREATE TABLE comments (id INTEGER, body TEXT);\nCREATE INDEX idx_posts_title ON posts(title);\n"
-    let diff = diff_schema(before, after)
+    let diff = ok_diff(diff_schema(before, after))
     assert diff.added.len() == 1
     assert diff.added[0].name == "comments"
     assert diff.removed.len() == 1
@@ -372,14 +403,14 @@ test "schema diff ignores formatting, quoting and sqlite internals" {
     let after = "create table if not exists users (id INTEGER, name TEXT);"
     // Keyword case differs in the statement text, so this is a change
     // of text but not of columns; identical dumps diff empty.
-    let same = diff_schema(before, before)
+    let same = ok_diff(diff_schema(before, before))
     assert same.is_empty()
     assert render_diff(same) == "(no schema changes)\n"
-    let objects = parse_schema(before)
+    let objects = ok_schema(parse_schema(before))
     assert objects.len() == 1
     assert objects[0].name == "users"
     assert objects[0].columns.len() == 2
-    let diff = diff_schema(before, after)
+    let diff = ok_diff(diff_schema(before, after))
     assert diff.added.is_empty()
     assert diff.removed.is_empty()
 }
@@ -387,8 +418,944 @@ test "schema diff ignores formatting, quoting and sqlite internals" {
 test "schema diff handles semicolons in strings and views" {
     let before = "CREATE VIEW v AS SELECT 'a;b' AS x;\nCREATE TABLE t (id INTEGER);"
     let after = "CREATE VIEW v AS SELECT 'a;c' AS x;\nCREATE TABLE t (id INTEGER);"
-    let diff = diff_schema(before, after)
+    let diff = ok_diff(diff_schema(before, after))
     assert diff.changed.len() == 1
     assert diff.changed[0].kind == "VIEW"
     assert diff.changed[0].name == "v"
+}
+
+test "restore refuses target inside snapshot root or symlinked to backup" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "precious")?
+        let _ = ok_manifest(backup_create(root, "b1", src, 1))
+        // Target is the backup file itself, another path inside the
+        // root, and a symlink resolving onto the backup: all refused,
+        // and the backup is untouched.
+        assert restore(root, "b1", "${root}/b1/db.sqlite", true) is .Err(_)
+        assert restore(root, "b1", "${root}/evil.db", true) is .Err(_)
+        assert !std.sys.Fs.exists("${root}/evil.db")?
+        let link = tmp.join("link.db")?
+        std.sys.Fs.symlink("${root}/b1/db.sqlite", link)?
+        assert restore(root, "b1", link, true) is .Err(_)
+        let report = verify(root, "b1")
+        assert (match report { .Ok(v) => v.ok, .Err(_) => false })
+        // A symlink target pointing outside the root is also refused
+        // rather than silently replaced or followed.
+        let outside = tmp.join("outside.db")?
+        write_db(outside, "outside-data")?
+        let outside_sha = sha_of_file(outside)
+        let link2 = tmp.join("link2.db")?
+        std.sys.Fs.symlink(outside, link2)?
+        assert restore(root, "b1", link2, true) is .Err(_)
+        assert sha_of_file(outside) == outside_sha
+    }
+}
+
+test "restore removes stale journal and shm, never installs shm" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let src = tmp.join("app.db")?
+        write_db(src, "with-wal-and-shm")?
+        std.sys.Fs.write("${src}-wal", wal_bytes("wal-data"))?
+        std.sys.Fs.write("${src}-shm", std.bytes.of_str("shm-data"))?
+        let m = ok_manifest(backup_create(root, "b1", src, 1))
+        assert m.shm_present
+        assert !m.journal_present
+        let target = "${work}/app.db"
+        write_db(target, "old")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("stale-wal"))?
+        std.sys.Fs.write("${target}-shm", std.bytes.of_str("stale-shm"))?
+        std.sys.Fs.write("${target}-journal", std.bytes.of_str("stale-journal"))?
+        let _ = ok_manifest(restore(root, "b1", target, true))
+        assert sha_of_file(target) == m.db_sha256
+        assert sha_of_file("${target}-wal") == m.wal_sha256
+        // -shm is rebuilt by SQLite from the WAL, never restored, and
+        // the stale -journal must not survive to be replayed.
+        assert !std.sys.Fs.exists("${target}-shm")?
+        assert !std.sys.Fs.exists("${target}-journal")?
+        assert leftover_count(work)? == 0
+    }
+}
+
+test "failed restore preserves the old target exactly" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let src = tmp.join("app.db")?
+        write_db(src, "new-data")?
+        let _ = ok_manifest(backup_create(root, "b1", src, 1))
+        let target = "${work}/app.db"
+        write_db(target, "old-data")?
+        let old_sha = sha_of_file(target)
+        // A directory where the WAL sidecar belongs blocks the swap
+        // before anything is touched.
+        std.sys.Fs.make_dir_all("${target}-wal")?
+        assert restore(root, "b1", target, true) is .Err(_)
+        assert sha_of_file(target) == old_sha
+        assert leftover_count(work)? == 0
+        std.sys.Fs.remove_tree("${target}-wal")?
+        // Corrupted backup with overwrite=true: old target survives.
+        write_db("${root}/b1/db.sqlite", "tampered")?
+        assert restore(root, "b1", target, true) is .Err(_)
+        assert sha_of_file(target) == old_sha
+        assert leftover_count(work)? == 0
+        // No-overwrite also refuses when only a stale sidecar exists.
+        let target2 = "${work}/other.db"
+        std.sys.Fs.write("${target2}-wal", wal_bytes("stale"))?
+        let src2 = tmp.join("app2.db")?
+        write_db(src2, "second")?
+        let _ = ok_manifest(backup_create(root, "b2", src2, 2))
+        assert restore(root, "b2", target2, false) is .Err(_)
+        assert !std.sys.Fs.exists(target2)?
+        assert std.sys.Fs.exists("${target2}-wal")?
+    }
+}
+
+test "snapshot refuses hot journal, truncated db and malformed wal" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("snaps")?
+        let src = tmp.join("app.db")?
+        write_db(src, "good")?
+        let _ = ok_manifest(snapshot_create(root, "good", src, 1))
+        // Hot rollback journal: transaction in flight / recovery pending.
+        std.sys.Fs.write("${src}-journal", std.bytes.of_str("hot"))?
+        assert snapshot_create(root, "hot", src, 2) is .Err(_)
+        std.sys.Fs.remove("${src}-journal")?
+        // Header-valid but truncated to a non-page-multiple length.
+        let truncated = tmp.join("truncated.db")?
+        std.sys.Fs.write(truncated, db_bytes("x").slice(0, 300))?
+        assert snapshot_create(root, "truncated", truncated, 3) is .Err(_)
+        // Bogus page size in the header.
+        let bad_page = tmp.join("badpage.db")?
+        let bad_bytes = db_bytes("x")
+        bad_bytes[16] = 3
+        bad_bytes[17] = 0
+        std.sys.Fs.write(bad_page, bad_bytes)?
+        assert snapshot_create(root, "badpage", bad_page, 4) is .Err(_)
+        // Malformed WAL beside a valid database.
+        std.sys.Fs.write("${src}-wal", std.bytes.of_str("not-a-wal"))?
+        assert snapshot_create(root, "badwal", src, 5) is .Err(_)
+        std.sys.Fs.remove("${src}-wal")?
+        // Nothing partial was published and no staging dirs remain.
+        let listed = match list_snapshots(root) { .Ok(v) => v, .Err(_) => Vec.new<Manifest>() }
+        assert listed.len() == 1
+        assert listed[0].name == "good"
+        assert leftover_count(root)? == 0
+        // A journal appearing inside a snapshot dir fails verification.
+        std.sys.Fs.write("${root}/good/db.sqlite-journal", std.bytes.of_str("stray"))?
+        let report = verify(root, "good")
+        assert !(match report { .Ok(v) => v.ok, .Err(_) => true })
+        assert restore(root, "good", tmp.join("out.db")?, false) is .Err(_)
+    }
+}
+
+test "manifest is bound to its directory and strictly decoded" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        let _ = ok_manifest(backup_create(root, "b1", src, 1))
+        let manifest_path = "${root}/b1/manifest.txt"
+        let original = std.sys.Fs.read_text(manifest_path)?
+        // Name mismatch: read/verify/restore/delete all refuse, the
+        // directory is not listed and not deleted.
+        std.sys.write_text(manifest_path, original.replace("name=b1", "name=b2"))?
+        assert read_manifest(root, "b1") is .Err(_)
+        assert verify(root, "b1") is .Err(_)
+        assert restore(root, "b1", tmp.join("out.db")?, false) is .Err(_)
+        assert snapshot_delete(root, "b1") is .Err(_)
+        assert std.sys.Fs.exists("${root}/b1/db.sqlite")?
+        // Strict list refuses; detailed list reports the problem.
+        assert list_snapshots(root) is .Err(_)
+        let detailed = match list_snapshots_detailed(root) {
+            .Ok(v) => v,
+            .Err(_) => SnapshotListing {
+                manifests: Vec.new<Manifest>(), problems: Vec.new<str>(),
+            },
+        }
+        assert detailed.manifests.is_empty()
+        assert detailed.problems.len() == 1
+        // Unknown kind is refused at decode.
+        std.sys.write_text(manifest_path, original.replace("kind=backup", "kind=evil"))?
+        assert read_manifest(root, "b1") is .Err(_)
+        // A manifest claiming a journal (with matching file) is not
+        // trusted: verify reports it and restore refuses.
+        let claimed = original.replace("journal_present=0", "journal_present=1")
+            .replace("journal_size=0", "journal_size=1")
+            .replace("journal_sha256=\n", "journal_sha256=${sha256_hex_str("j")}\n")
+        std.sys.write_text(manifest_path, claimed)?
+        std.sys.Fs.write("${root}/b1/db.sqlite-journal", std.bytes.of_str("j"))?
+        let report = verify(root, "b1")
+        assert !(match report { .Ok(v) => v.ok, .Err(_) => true })
+        assert restore(root, "b1", tmp.join("out2.db")?, false) is .Err(_)
+        // Strict decode: duplicate, unknown, bad number, bad hash.
+        assert manifest_decode("${original}name=dup\n") is .Err(_)
+        assert manifest_decode("${original}bogus=1\n") is .Err(_)
+        assert manifest_decode(original.replace("created_ms=1", "created_ms=soon")) is .Err(_)
+        assert manifest_decode(original.replace("wal_present=0", "wal_present=yes")) is .Err(_)
+        let bad_hash = original.replace("db_sha256=", "db_sha256=zz")
+        assert manifest_decode(bad_hash) is .Err(_)
+    }
+}
+
+test "large database snapshot and restore across hash chunks" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let payload = ""
+        let i: u64 = 0
+        loop {
+            if i >= 70000 { break }
+            payload.push("x")
+            i = i + 1
+        }
+        let src = tmp.join("big.db")?
+        write_db(src, payload)?
+        let m = ok_manifest(backup_create(root, "big", src, 1))
+        assert m.db_size > 65536
+        let target = tmp.join("big-restored.db")?
+        let _ = ok_manifest(restore(root, "big", target, false))
+        assert sha_of_file(target) == m.db_sha256
+        assert sha_of_file(src) == m.db_sha256
+    }
+}
+
+priv fn mig(version: u64, name: str) -> Migration {
+    Migration { version: version, name: name.clone(), sql: "sql-${version}-${name}" }
+}
+
+priv fn open_ledger(path: str) -> Ledger needs { std.sys.Fs } {
+    match Ledger.open_or_create(path) {
+        .Ok(v) => v,
+        .Err(_) => empty_ledger(""),
+    }
+}
+
+priv fn assert_no_lock(move opt: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move opt {
+        .Some(lock) => {
+            std.sys.Fs.Lock.release(move lock)
+            assert false
+        }
+        .None => {},
+    }
+}
+
+priv fn assert_lock_and_release(move opt: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move opt {
+        .Some(lock) => std.sys.Fs.Lock.release(move lock),
+        .None => assert false,
+    }
+}
+
+priv fn raw_ledger_line(body: str) -> str {
+    "${body}\t#${sha256_hex_str(body)}\n"
+}
+
+test "ledger transactional intent lifecycle and crash recovery" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("migrations.ledger")?
+        let ledger = open_ledger(path)
+        // Commit without begin is refused.
+        assert ledger.commit_apply(mig(1, "one"), 100) is .Err(_)
+        // Begin is durable and idempotent for the same migration.
+        assert ledger.begin_apply(mig(1, "one"), 100) is .Ok(_)
+        assert ledger.begin_apply(mig(1, "one"), 101) is .Ok(_)
+        assert ledger.pending_intent().is_some()
+        // Simulated crash: reopen, intent survives and blocks progress.
+        let recovered = open_ledger(path)
+        assert recovered.pending_intent().is_some()
+        assert recovered.entries.is_empty()
+        let all = Vec.new<Migration>()
+        all.push(mig(1, "one"))
+        all.push(mig(2, "two"))
+        assert recovered.pending(all) is .Err(_)
+        assert recovered.verify_against(all).len() == 1
+        assert recovered.record(mig(2, "two"), 200) is .Err(_)
+        assert recovered.begin_apply(mig(2, "two"), 200) is .Err(_)
+        // Wrong SQL cannot commit or abort the intent.
+        let wrong = Migration { version: 1, name: "one", sql: "different" }
+        assert recovered.commit_apply(wrong, 200) is .Err(_)
+        assert recovered.abort_apply(2, 200) is .Err(_)
+        assert recovered.pending_intent().is_some()
+        // Abort resolves it; the migration can then run for real.
+        assert recovered.abort_apply(1, 300) is .Ok(true)
+        assert recovered.abort_apply(1, 300) is .Ok(false)
+        assert recovered.begin_apply(mig(1, "one"), 400) is .Ok(_)
+        assert recovered.commit_apply(mig(1, "one"), 500) is .Ok(_)
+        // Idempotent commit retry after a crash past the commit.
+        assert recovered.commit_apply(mig(1, "one"), 600) is .Ok(_)
+        assert recovered.is_applied(1)
+        // record() completes a matching intent.
+        assert recovered.begin_apply(mig(2, "two"), 700) is .Ok(_)
+        assert recovered.record(mig(2, "two"), 800) is .Ok(_)
+        assert recovered.pending_intent().is_none()
+        assert recovered.current_version() == 2
+        // Full audit history: started, aborted, started, applied,
+        // started, applied.
+        let reopened = open_ledger(path)
+        assert reopened.history.len() == 6
+        assert reopened.entries.len() == 2
+    }
+}
+
+test "ledger strict open, strict parse, set validation, rollback rules" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("migrations.ledger")?
+        // Strict open: typo'd path and empty path are errors.
+        assert Ledger.open(path) is .Err(_)
+        assert Ledger.open("") is .Err(_)
+        let sha = sha256_hex_str("x")
+        // Legacy line (no kind) still replays as applied.
+        std.sys.write_text(path, raw_ledger_line("1\tone\t${sha}\t100"))?
+        let legacy = match Ledger.open(path) {
+            .Ok(v) => v,
+            .Err(_) => empty_ledger(""),
+        }
+        assert legacy.entries.len() == 1
+        // Strict field validation, each with a correct line checksum.
+        let bad_bodies = Vec.new<str>()
+        bad_bodies.push("applied\t1\tone\tzz\t100")
+        bad_bodies.push("applied\t1\tone\t${sha}\tsoon")
+        bad_bodies.push("applied\t0\tone\t${sha}\t100")
+        bad_bodies.push("applied\t01\tone\t${sha}\t100")
+        bad_bodies.push("applied\t1\t\t${sha}\t100")
+        bad_bodies.push("exploded\t1\tone\t${sha}\t100")
+        for body in bad_bodies {
+            std.sys.write_text(path, raw_ledger_line(body))?
+            assert Ledger.open(path) is .Err(_)
+        }
+        // Impossible transitions: gap, duplicate name, non-top rollback,
+        // commit mismatching the intent, blank line.
+        let gap = "${raw_ledger_line("applied\t1\tone\t${sha}\t100")}${raw_ledger_line("applied\t3\tthree\t${sha}\t100")}"
+        std.sys.write_text(path, gap)?
+        assert Ledger.open(path) is .Err(_)
+        let dup_name = "${raw_ledger_line("applied\t1\tone\t${sha}\t100")}${raw_ledger_line("applied\t2\tone\t${sha}\t100")}"
+        std.sys.write_text(path, dup_name)?
+        assert Ledger.open(path) is .Err(_)
+        let bad_rollback = "${raw_ledger_line("applied\t1\tone\t${sha}\t100")}${raw_ledger_line("applied\t2\ttwo\t${sha}\t100")}${raw_ledger_line("rolled_back\t1\tone\t${sha}\t100")}"
+        std.sys.write_text(path, bad_rollback)?
+        assert Ledger.open(path) is .Err(_)
+        let mismatch = "${raw_ledger_line("started\t1\tone\t${sha}\t100")}${raw_ledger_line("applied\t1\tone\t${sha256_hex_str("y")}\t100")}"
+        std.sys.write_text(path, mismatch)?
+        assert Ledger.open(path) is .Err(_)
+        std.sys.write_text(path, "${raw_ledger_line("applied\t1\tone\t${sha}\t100")}\n")?
+        assert Ledger.open(path) is .Err(_)
+        // Set validation: gap, duplicate, unsorted, not from 1, dup name.
+        let fresh = open_ledger(tmp.join("fresh.ledger")?)
+        let gap_set = Vec.new<Migration>()
+        gap_set.push(mig(1, "one"))
+        gap_set.push(mig(3, "three"))
+        assert fresh.pending(gap_set) is .Err(_)
+        let dup_set = Vec.new<Migration>()
+        dup_set.push(mig(1, "one"))
+        dup_set.push(mig(1, "uno"))
+        assert fresh.pending(dup_set) is .Err(_)
+        let unsorted = Vec.new<Migration>()
+        unsorted.push(mig(2, "two"))
+        unsorted.push(mig(1, "one"))
+        assert fresh.pending(unsorted) is .Err(_)
+        let late = Vec.new<Migration>()
+        late.push(mig(2, "two"))
+        assert fresh.pending(late) is .Err(_)
+        let dup_names = Vec.new<Migration>()
+        dup_names.push(mig(1, "same"))
+        dup_names.push(mig(2, "same"))
+        assert validate_migrations(dup_names) is .Err(_)
+        // Out-of-order and gap records are refused live, too.
+        assert fresh.record(mig(2, "two"), 100) is .Ok(_)
+        assert fresh.record(mig(1, "one"), 200) is .Err(_)
+        assert fresh.record(mig(4, "four"), 200) is .Err(_)
+        assert fresh.record(mig(3, "three"), 200) is .Ok(_)
+        // Rollback only the top; history is append-only.
+        assert fresh.record_rollback(2, 300) is .Err(_)
+        assert fresh.record_rollback(3, 300) is .Ok(true)
+        assert fresh.history.len() == 3
+        assert fresh.record(mig(3, "three"), 400) is .Ok(_)
+        assert fresh.history.len() == 4
+        assert fresh.current_version() == 3
+    }
+}
+
+test "ledger stale copies reload under lock, lock contention is real" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("migrations.ledger")?
+        let a = open_ledger(path)
+        let b = open_ledger(path)
+        assert a.record(mig(1, "one"), 100) is .Ok(_)
+        // b is stale (empty); recording 2 must reload, not overwrite 1.
+        assert b.record(mig(2, "two"), 200) is .Ok(_)
+        assert b.entries.len() == 2
+        // Stale duplicate is diagnosed against fresh state.
+        assert b.record(mig(1, "one"), 300) is .Err(_)
+        assert a.record(mig(3, "three"), 300) is .Ok(_)
+        let reopened = open_ledger(path)
+        assert reopened.entries.len() == 3
+        assert reopened.current_version() == 3
+        // The advisory lock really excludes a second holder (flock is
+        // per open-file-description, so this is the cross-process
+        // mechanism, exercised in-process).
+        {
+            let held = std.sys.Fs.lock_path(path)?
+            defer std.sys.Fs.Lock.release(move held)
+            assert_no_lock(std.sys.Fs.try_lock_path(path)?)
+        }
+        assert_lock_and_release(std.sys.Fs.try_lock_path(path)?)
+    }
+}
+
+test "schema diff trigger bodies, comments and quoted identifiers" {
+    let before = "CREATE TABLE t (id INTEGER, note TEXT DEFAULT 'a;b');\n-- comment ; with ' quote\n/* block ; comment */\nCREATE TRIGGER trg AFTER INSERT ON t BEGIN\n  UPDATE t SET note = 'x;y' WHERE id = NEW.id;\n  INSERT INTO log VALUES (CASE WHEN NEW.id > 0 THEN 'pos;1' ELSE 'neg' END);\nEND;\nCREATE TABLE \"my table\" (\"full name\" TEXT, [check] INTEGER, `tick col` TEXT);\n"
+    let objects = ok_schema(parse_schema(before))
+    assert objects.len() == 3
+    assert objects[1].kind == "TRIGGER"
+    assert objects[1].name == "trg"
+    assert objects[2].name == "my table"
+    assert objects[2].columns.len() == 3
+    assert objects[2].columns[0] == "full name"
+    assert objects[2].columns[1] == "check"
+    // Identical dump: no diff, trigger not split into phantoms.
+    assert ok_diff(diff_schema(before, before)).is_empty()
+    // One changed line inside the trigger body: exactly one change.
+    let after = before.replace("'x;y'", "'x;z'")
+    let diff = ok_diff(diff_schema(before, after))
+    assert diff.added.is_empty()
+    assert diff.removed.is_empty()
+    assert diff.changed.len() == 1
+    assert diff.changed[0].kind == "TRIGGER"
+    assert diff.changed[0].name == "trg"
+    // Comment-only and formatting changes are not diffs.
+    let commented = before.replace("-- comment ; with ' quote", "-- other ; comment")
+    assert ok_diff(diff_schema(before, commented)).is_empty()
+    // Removing the trigger is one removal, not a pile of fragments.
+    let no_trigger = "CREATE TABLE t (id INTEGER, note TEXT DEFAULT 'a;b');\nCREATE TABLE \"my table\" (\"full name\" TEXT, [check] INTEGER, `tick col` TEXT);\n"
+    let removed = ok_diff(diff_schema(before, no_trigger))
+    assert removed.removed.len() == 1
+    assert removed.removed[0].name == "trg"
+    assert removed.changed.is_empty()
+}
+
+test "schema diff case, schema qualification and literal sensitivity" {
+    let before = "CREATE TABLE main.Users (ID INTEGER, Name TEXT);\nCREATE TABLE aux.users (id INTEGER);\nCREATE VIEW v AS SELECT 'a' AS x;\n"
+    let after = "create table if not exists \"users\" (id integer, name text);\nCREATE TABLE aux.USERS (id INTEGER, extra TEXT);\nCREATE VIEW v AS SELECT 'a' AS x;\n"
+    let diff = ok_diff(diff_schema(before, after))
+    // main.Users == users (case/quoting/IF NOT EXISTS); aux.users is a
+    // different object and gained a column.
+    assert diff.added.is_empty()
+    assert diff.removed.is_empty()
+    assert diff.changed.len() == 1
+    assert diff.changed[0].schema == "aux"
+    assert diff.changed[0].added_columns.len() == 1
+    assert diff.changed[0].added_columns[0] == "extra"
+    // String literal case is significant.
+    let literal = ok_diff(diff_schema(before, before.replace("'a'", "'A'")))
+    assert literal.changed.len() == 1
+    assert literal.changed[0].kind == "VIEW"
+    // Temp and main tables with the same name are distinct objects.
+    let temp = ok_schema(parse_schema("CREATE TEMP TABLE t (id INTEGER);\nCREATE TABLE t (id INTEGER);\n"))
+    assert temp.len() == 2
+    // CREATE OR REPLACE replaces rather than duplicates.
+    let replaced = ok_schema(parse_schema("CREATE VIEW v AS SELECT 1 AS x;\nCREATE OR REPLACE VIEW v AS SELECT 2 AS x;\n"))
+    assert replaced.len() == 1
+}
+
+test "prune keep zero, prune_all, kind, future, parent and broken rails" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("store")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        let _ = ok_manifest(backup_create(root, "b1", src, 100))
+        let _ = ok_manifest(backup_create(root, "b2", src, 200))
+        let _ = ok_manifest(backup_create(root, "b3", src, 300))
+        let _ = ok_manifest(branch_create(root, "child", "b3", 400))
+        // keep=0 and unknown kind delete nothing.
+        assert prune(root, "backup", 0, 10000) is .Err(_)
+        assert prune(root, "bogus", 1, 10000) is .Err(_)
+        assert std.sys.Fs.exists("${root}/b1/db.sqlite")?
+        // Normal retention still works; parent b3 survives.
+        let deleted = match prune(root, "backup", 1, 10000) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<str>(),
+        }
+        assert deleted.len() == 2
+        // prune_all refuses while a branch references the parent.
+        assert prune_all(root, "backup", 10000) is .Err(_)
+        assert std.sys.Fs.exists("${root}/b3/db.sqlite")?
+        assert snapshot_delete(root, "child") is .Ok(true)
+        let all_deleted = match prune_all(root, "backup", 10000) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<str>(),
+        }
+        assert all_deleted.len() == 1
+        assert all_deleted[0] == "b3"
+        // Future-dated entry refuses the whole prune.
+        let _ = ok_manifest(snapshot_create(root, "old", src, 100))
+        let _ = ok_manifest(snapshot_create(root, "future", src, 999999))
+        assert prune(root, "snapshot", 1, 10000) is .Err(_)
+        assert std.sys.Fs.exists("${root}/old/db.sqlite")?
+        assert snapshot_delete(root, "future") is .Ok(true)
+        // Broken manifest: list and prune refuse, nothing deleted.
+        let manifest_path = "${root}/old/manifest.txt"
+        let original = std.sys.Fs.read_text(manifest_path)?
+        std.sys.write_text(manifest_path, original.replace("name=old", "name=other"))?
+        assert list_snapshots(root) is .Err(_)
+        assert prune_all(root, "", 10000) is .Err(_)
+        assert std.sys.Fs.exists("${root}/old/db.sqlite")?
+        std.sys.write_text(manifest_path, original)?
+        // Parent and branch doomed in the same prune: both go.
+        let _ = ok_manifest(branch_create(root, "kid", "old", 200))
+        let _ = ok_manifest(snapshot_create(root, "newest", src, 300))
+        let both = match prune(root, "", 1, 10000) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<str>(),
+        }
+        assert both.len() == 2
+        assert both[0] == "old"
+        assert both[1] == "kid"
+        assert std.sys.Fs.exists("${root}/newest/db.sqlite")?
+    }
+}
+
+test "root lock excludes writers, shares readers" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("store")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        let _ = ok_manifest(snapshot_create(root, "s1", src, 100))
+        // Exclusive holder excludes both shared and exclusive.
+        {
+            let held = std.sys.Fs.lock_path(root_lock_path(root), .Exclusive)?
+            defer std.sys.Fs.Lock.release(move held)
+            assert_no_lock(std.sys.Fs.try_lock_path(root_lock_path(root), .Shared)?)
+            assert_no_lock(std.sys.Fs.try_lock_path(root_lock_path(root), .Exclusive)?)
+        }
+        // Shared holders coexist; exclusive waits them out.
+        {
+            let reader1 = std.sys.Fs.lock_path(root_lock_path(root), .Shared)?
+            defer std.sys.Fs.Lock.release(move reader1)
+            let reader2 = std.sys.Fs.try_lock_path(root_lock_path(root), .Shared)?
+            defer assert_lock_and_release(move reader2)
+            assert_no_lock(std.sys.Fs.try_lock_path(root_lock_path(root), .Exclusive)?)
+        }
+        // Duplicate create under the lock still refuses cleanly.
+        assert snapshot_create(root, "s1", src, 200) is .Err(_)
+        let report = verify(root, "s1")
+        assert (match report { .Ok(v) => v.ok, .Err(_) => false })
+    }
+}
+
+// ---------- differential review regressions ----------
+
+test "manifest symlink, noncanonical numbers and bad escapes are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        let _ = ok_manifest(backup_create(root, "b1", src, 1))
+        let manifest_path = "${root}/b1/manifest.txt"
+        let original = std.sys.Fs.read_text(manifest_path)?
+        // Non-canonical spellings the writer never emits.
+        assert manifest_decode(original.replace("created_ms=1", "created_ms=+1")) is .Err(_)
+        assert manifest_decode(original.replace("created_ms=1", "created_ms=001")) is .Err(_)
+        assert manifest_decode(original.replace("source=", "source=a\\zb")) is .Err(_)
+        assert manifest_decode(original.replace("source=", "source=abc\\")) is .Err(_)
+        // A symlinked manifest is not followed, even when its target
+        // holds a perfectly valid manifest for this directory.
+        let elsewhere = tmp.join("elsewhere.txt")?
+        std.sys.write_text(elsewhere, original)?
+        std.sys.Fs.remove_tree(manifest_path)?
+        std.sys.Fs.symlink(elsewhere, manifest_path)?
+        assert read_manifest(root, "b1") is .Err(_)
+        assert verify(root, "b1") is .Err(_)
+        assert restore(root, "b1", tmp.join("out.db")?, false) is .Err(_)
+        assert snapshot_delete(root, "b1") is .Err(_)
+        assert std.sys.Fs.exists("${root}/b1/db.sqlite")?
+    }
+}
+
+test "delete refuses to orphan a surviving branch, prune orders children first" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        let _ = ok_manifest(snapshot_create(root, "s1", src, 1))
+        let _ = ok_manifest(branch_create(root, "br1", "s1", 2))
+        let _ = ok_manifest(branch_create(root, "br2", "br1", 3))
+        // Direct delete has the same parent rail as prune.
+        assert snapshot_delete(root, "s1") is .Err(_)
+        assert snapshot_delete(root, "br1") is .Err(_)
+        assert std.sys.Fs.exists("${root}/s1/db.sqlite")?
+        // Pruning everything deletes br2 before br1 before s1 even
+        // though s1 is oldest, and reports oldest first.
+        let deleted = match prune_all(root, "", 1000) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<str>(),
+        }
+        assert deleted.len() == 3
+        assert deleted[0] == "s1"
+        assert deleted[2] == "br2"
+        assert !std.sys.Fs.exists("${root}/br2")?
+    }
+}
+
+test "restore rechecks the alias guard inside the locked swap" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "precious")?
+        let b1 = ok_manifest(backup_create(root, "b1", src, 1))
+        write_db(src, "other-data")?
+        let _ = ok_manifest(backup_create(root, "b2", src, 2))
+        // Simulate the race the recheck exists for: the alias guard
+        // passed while the target parent was a real directory, then
+        // the parent was swapped for a symlink into the root, so the
+        // locked swap phase now faces a target inside b1. Restoring
+        // b2 there must refuse and leave b1 byte-identical.
+        let work = tmp.join("work")?
+        std.sys.Fs.symlink("${root}/b1", work)?
+        assert restore_locked(root, "b2", "${work}/db.sqlite", true, work) is .Err(_)
+        assert sha_of_file("${root}/b1/db.sqlite") == b1.db_sha256
+        let report = verify(root, "b1")
+        assert (match report { .Ok(v) => v.ok, .Err(_) => false })
+        assert leftover_count("${root}/b1")? == 0
+    }
+}
+
+test "prune and ledger replay survive extreme timestamps and versions" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        let _ = ok_manifest(backup_create(root, "b1", src, 1))
+        let _ = ok_manifest(backup_create(root, "b2", src, 2))
+        // now_ms at u64 max: the future-entry rail must not overflow.
+        let pruned = prune(root, "", 1, 18446744073709551615)
+        assert pruned is .Ok(_)
+        // A crafted ledger topping out at u64 max refuses the next
+        // event instead of trapping on top + 1.
+        let path = tmp.join("ledger.txt")?
+        let sha = sha256_hex_str("sql")
+        let line1 = raw_ledger_line("applied\t18446744073709551615\tmax\t${sha}\t1000")
+        let line2 = raw_ledger_line("started\t1\tnext\t${sha}\t1001")
+        std.sys.write_text(path, "${line1}${line2}")?
+        assert Ledger.open(path) is .Err(_)
+    }
+}
+
+test "ledger rejects backdated and verbatim-replayed lines" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        // Live: recording with a backwards clock is refused.
+        let ledger = match Ledger.open_or_create("") {
+            .Ok(v) => v,
+            .Err(_) => empty_ledger(""),
+        }
+        assert ledger.record(mig(1, "one"), 1000) is .Ok(_)
+        assert ledger.record(mig(2, "two"), 500) is .Err(_)
+        assert ledger.record(mig(2, "two"), 1000) is .Ok(_)
+        // Replay forgery: apply, roll back, re-apply, then append the
+        // original rolled_back line verbatim. Its checksum verifies
+        // and the transition is legal, but its old timestamp gives
+        // it away.
+        let path = tmp.join("ledger.txt")?
+        let sha = sha256_hex_str("sql")
+        let applied = raw_ledger_line("applied\t1\tone\t${sha}\t100")
+        let rolled = raw_ledger_line("rolled_back\t1\tone\t${sha}\t200")
+        let reapplied = raw_ledger_line("applied\t1\tone\t${sha}\t300")
+        std.sys.write_text(path, "${applied}${rolled}${reapplied}${rolled}")?
+        assert Ledger.open(path) is .Err(_)
+        // The same history without the replayed line opens cleanly.
+        std.sys.write_text(path, "${applied}${rolled}${reapplied}")?
+        assert Ledger.open(path) is .Ok(_)
+    }
+}
+
+test "schema diff trigger case and end columns, end comments" {
+    // Closing END with a comment before its semicolon must still
+    // close the body; the next table is its own object.
+    let dump = "CREATE TABLE t (id INTEGER);\nCREATE TRIGGER trg AFTER INSERT ON t BEGIN\n UPDATE t SET id = id + 1;\nEND /* done */;\nCREATE TABLE after_trg (id INTEGER);\n"
+    let objects = ok_schema(parse_schema(dump))
+    assert objects.len() == 3
+    assert objects[2].name == "after_trg"
+    let dump_line = dump.replace("END /* done */;", "END -- done\n;")
+    assert ok_schema(parse_schema(dump_line)).len() == 3
+    // Bare columns named case/end inside the body unbalance nothing.
+    let dump2 = "CREATE TABLE t (id INTEGER);\nCREATE TRIGGER trg AFTER INSERT ON t BEGIN\n INSERT INTO t SELECT case FROM u;\n INSERT INTO t SELECT end;\n UPDATE t SET id = 1;\nEND;\nCREATE TABLE after2 (id INTEGER);\n"
+    let objects2 = ok_schema(parse_schema(dump2))
+    assert objects2.len() == 3
+    assert objects2[1].sql.contains("UPDATE")
+    assert objects2[2].name == "after2"
+    // A real CASE whose THEN branch is the end column.
+    let dump3 = "CREATE TABLE t (id INTEGER);\nCREATE TRIGGER trg AFTER INSERT ON t BEGIN\n INSERT INTO t SELECT CASE WHEN id > 0 THEN end ELSE 0 END FROM u;\nEND;\nCREATE TABLE after3 (id INTEGER);\n"
+    let objects3 = ok_schema(parse_schema(dump3))
+    assert objects3.len() == 3
+    assert objects3[2].name == "after3"
+}
+
+test "schema diff canonical identity is exact outside the head" {
+    // One quoted column vs a column plus a type word: not equal.
+    assert !ok_diff(diff_schema(
+        "CREATE TABLE t (\"a b\" INTEGER);\n",
+        "CREATE TABLE t (a b);\n")).is_empty()
+    // Qualifiers in a body are identity (temp shadows main); the
+    // same qualifier on the object name is spelling.
+    assert !ok_diff(diff_schema(
+        "CREATE VIEW v AS SELECT * FROM temp.t;\n",
+        "CREATE VIEW v AS SELECT * FROM t;\n")).is_empty()
+    assert !ok_diff(diff_schema(
+        "CREATE VIEW v AS SELECT * FROM main.t;\n",
+        "CREATE VIEW v AS SELECT * FROM t;\n")).is_empty()
+    assert ok_diff(diff_schema(
+        "CREATE TABLE main.t (id INTEGER);\n",
+        "CREATE TABLE t (id INTEGER);\n")).is_empty()
+    assert ok_diff(diff_schema(
+        "CREATE TEMP TABLE t (id INTEGER);\n",
+        "CREATE TABLE temp.t (id INTEGER);\n")).is_empty()
+    // Blob hex case is spelling; string literal case is not.
+    assert ok_diff(diff_schema(
+        "CREATE TABLE t (b BLOB DEFAULT X'AB');\n",
+        "CREATE TABLE t (b BLOB DEFAULT x'ab');\n")).is_empty()
+}
+
+test "schema diff spaced qualification, key column, ctas columns" {
+    let objects = ok_schema(parse_schema("CREATE TABLE main . spaced (id INTEGER, key TEXT);\n"))
+    assert objects.len() == 1
+    assert objects[0].schema == "main"
+    assert objects[0].name == "spaced"
+    assert objects[0].columns.len() == 2
+    assert objects[0].columns[1] == "key"
+    let objects2 = ok_schema(parse_schema("CREATE TABLE aux. spaced2 (id INTEGER);\nCREATE TABLE aux .spaced3 (id INTEGER);\n"))
+    assert objects2.len() == 2
+    assert objects2[0].schema == "aux"
+    assert objects2[0].name == "spaced2"
+    assert objects2[1].schema == "aux"
+    assert objects2[1].name == "spaced3"
+    // CTAS columns are unknown from dump text, never invented.
+    let ctas = ok_schema(parse_schema("CREATE TABLE c AS SELECT count(*) AS n FROM t;\n"))
+    assert ctas.len() == 1
+    assert ctas[0].columns.is_empty()
+}
+
+test "prune refuses cyclic branch parents, delete refuses broken roots" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        let _ = ok_manifest(snapshot_create(root, "s1", src, 1))
+        let _ = ok_manifest(branch_create(root, "br1", "s1", 2))
+        // Hand-craft a parent cycle: s1 becomes a branch of br1.
+        let manifest_path = "${root}/s1/manifest.txt"
+        let original = std.sys.Fs.read_text(manifest_path)?
+        std.sys.write_text(manifest_path, original
+            .replace("kind=snapshot", "kind=branch")
+            .replace("parent=\n", "parent=br1\n"))?
+        assert prune_all(root, "", 1000) is .Err(_)
+        assert std.sys.Fs.exists("${root}/s1/db.sqlite")?
+        assert std.sys.Fs.exists("${root}/br1/db.sqlite")?
+        // Restore the honest manifest, then break an unrelated entry:
+        // delete refuses because a broken branch could reference s1.
+        std.sys.write_text(manifest_path, original)?
+        std.sys.Fs.make_dir_all("${root}/broken")?
+        assert snapshot_delete(root, "br1") is .Err(_)
+        assert std.sys.Fs.exists("${root}/br1/db.sqlite")?
+    }
+}
+
+test "schema diff refuses unterminated quote comment bracket and trigger" {
+    // Each of these used to swallow the rest of the dump silently:
+    // the block-comment form even diffed as "(no schema changes)".
+    assert parse_schema(
+        "CREATE TABLE t (x TEXT DEFAULT 'abc); CREATE TABLE u (id INTEGER);")
+        is .Err(_)
+    assert parse_schema(
+        "CREATE TABLE t (x TEXT DEFAULT \"abc); CREATE TABLE u (id INTEGER);")
+        is .Err(_)
+    assert parse_schema("CREATE TABLE t (`id INTEGER);") is .Err(_)
+    assert parse_schema("CREATE TABLE t ([id INTEGER);") is .Err(_)
+    assert parse_schema(
+        "CREATE TABLE t (id INTEGER); /* oops CREATE TABLE u (id INTEGER);")
+        is .Err(_)
+    assert parse_schema(
+        "CREATE TABLE t (id INTEGER);\nCREATE TRIGGER trg AFTER INSERT ON t BEGIN\n UPDATE t SET id = 1;\nCREATE TABLE u (id INTEGER);")
+        is .Err(_)
+    // The diff error names the broken side.
+    let before_err = match diff_schema(
+        "CREATE TABLE t (id INTEGER); /* oops",
+        "CREATE TABLE t (id INTEGER);") {
+        .Err(e) => e,
+        .Ok(_) => "",
+    }
+    assert before_err.contains("before dump")
+    assert before_err.contains("unterminated block comment")
+    let after_err = match diff_schema(
+        "CREATE TABLE t (id INTEGER);",
+        "CREATE TABLE t (x TEXT DEFAULT 'abc);") {
+        .Err(e) => e,
+        .Ok(_) => "",
+    }
+    assert after_err.contains("after dump")
+    assert after_err.contains("unterminated string literal")
+    // Closed-at-EOF forms stay legal: block comment, line comment,
+    // and a trigger whose END has no trailing semicolon.
+    assert ok_schema(parse_schema(
+        "CREATE TABLE t (id INTEGER); /* done */")).len() == 1
+    assert ok_schema(parse_schema(
+        "CREATE TABLE t (id INTEGER); -- done")).len() == 1
+    assert ok_schema(parse_schema(
+        "CREATE TABLE t (id INTEGER);\nCREATE TRIGGER trg AFTER INSERT ON t BEGIN UPDATE t SET id = 1; END")).len() == 2
+}
+
+test "schema diff double-quoted string folds only where sqlite would" {
+    // Bare DEFAULT "abc" is the string 'abc' (DQS), case exact.
+    assert ok_diff(diff_schema(
+        "CREATE TABLE t (x TEXT DEFAULT \"abc\");\n",
+        "CREATE TABLE t (x TEXT DEFAULT 'abc');\n")).is_empty()
+    assert !ok_diff(diff_schema(
+        "CREATE TABLE t (x TEXT DEFAULT \"AbC\");\n",
+        "CREATE TABLE t (x TEXT DEFAULT \"abc\");\n")).is_empty()
+    // Identifier positions fold as identifiers.
+    assert ok_diff(diff_schema(
+        "CREATE TABLE \"t\" (\"id\" INTEGER, PRIMARY KEY (\"id\"));\n",
+        "CREATE TABLE t (id INTEGER, PRIMARY KEY (id));\n")).is_empty()
+    assert ok_diff(diff_schema(
+        "CREATE INDEX i ON \"t\" (\"id\");\n",
+        "CREATE INDEX i ON t (id);\n")).is_empty()
+    // A column of this table in CHECK is that column; a non-column
+    // name there is a string, per SQLite's fallback.
+    assert ok_diff(diff_schema(
+        "CREATE TABLE t (abc TEXT, x TEXT CHECK (x = \"abc\"));\n",
+        "CREATE TABLE t (abc TEXT, x TEXT CHECK (x = abc));\n")).is_empty()
+    assert ok_diff(diff_schema(
+        "CREATE TABLE t (x TEXT CHECK (x = \"zzz\"));\n",
+        "CREATE TABLE t (x TEXT CHECK (x = 'zzz'));\n")).is_empty()
+    // Ambiguous body position: never false-equal to the column, the
+    // string, or a case variant.
+    assert !ok_diff(diff_schema(
+        "CREATE VIEW v AS SELECT \"abc\" FROM t;\n",
+        "CREATE VIEW v AS SELECT abc FROM t;\n")).is_empty()
+    assert !ok_diff(diff_schema(
+        "CREATE VIEW v AS SELECT \"abc\" FROM t;\n",
+        "CREATE VIEW v AS SELECT 'abc' FROM t;\n")).is_empty()
+    assert !ok_diff(diff_schema(
+        "CREATE VIEW v AS SELECT \"AbC\" FROM t;\n",
+        "CREATE VIEW v AS SELECT \"abc\" FROM t;\n")).is_empty()
+}
+
+test "schema diff numeric literals canonical by value and storage class" {
+    assert ok_diff(diff_schema(
+        "CREATE TABLE t (a INTEGER DEFAULT 01, b REAL DEFAULT 1.50, c INTEGER DEFAULT 0x10, d VARCHAR(010));\n",
+        "CREATE TABLE t (a INTEGER DEFAULT 1, b REAL DEFAULT 1.5, c INTEGER DEFAULT 16, d VARCHAR(10));\n")).is_empty()
+    assert ok_diff(diff_schema(
+        "CREATE TABLE t (a REAL DEFAULT 1e2, b REAL DEFAULT .5, c REAL DEFAULT 5., d INTEGER DEFAULT +1, e INTEGER DEFAULT -0);\n",
+        "CREATE TABLE t (a REAL DEFAULT 100.0, b REAL DEFAULT 0.50, c REAL DEFAULT 5.0, d INTEGER DEFAULT 1, e INTEGER DEFAULT 0);\n")).is_empty()
+    // Hex wraps as signed 64-bit, exactly as SQLite reads it.
+    assert ok_diff(diff_schema(
+        "CREATE TABLE t (a INTEGER DEFAULT 0xFFFFFFFFFFFFFFFF);\n",
+        "CREATE TABLE t (a INTEGER DEFAULT -1);\n")).is_empty()
+    // Integer and real stay distinct, as do reals that merely
+    // round to the same double (exact decimal, no float fold).
+    assert !ok_diff(diff_schema(
+        "CREATE VIEW v AS SELECT 1 AS x;\n",
+        "CREATE VIEW v AS SELECT 1.0 AS x;\n")).is_empty()
+    assert !ok_diff(diff_schema(
+        "CREATE VIEW v AS SELECT 1.0 AS x;\n",
+        "CREATE VIEW v AS SELECT 1.0000000000000001 AS x;\n")).is_empty()
+    // A binary minus is not a sign fold: x - -1 is not rewritten.
+    assert !ok_diff(diff_schema(
+        "CREATE VIEW v AS SELECT x - -1 AS y FROM t;\n",
+        "CREATE VIEW v AS SELECT x + 1 AS y FROM t;\n")).is_empty()
+}
+
+test "lock sentinel non-regular refused, long leaf locks hashed stand-in" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("store")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        std.sys.Fs.make_dir_all(root)?
+        // Symlinked root sentinel: refused, target untouched, and
+        // nothing published. (A FIFO sentinel takes the same rail;
+        // it cannot be created from Blood std, so that form is
+        // covered by CLI probe, not here.)
+        let victim = tmp.join("victim.txt")?
+        std.sys.write_text(victim, "victim-content")?
+        std.sys.Fs.symlink(victim, "${root}/.dbtools-root.lock")?
+        assert snapshot_create(root, "s1", src, 100) is .Err(_)
+        assert std.sys.Fs.read_text(victim)? == "victim-content"
+        assert !std.sys.Fs.exists("${root}/s1")?
+        std.sys.Fs.remove_tree("${root}/.dbtools-root.lock")?
+        // Directory sentinel beside a ledger: refused the same way.
+        let ledger_path = tmp.join("led")?
+        std.sys.Fs.make_dir_all("${root}/../.led.lock")?
+        let blocked = match Ledger.open_or_create(ledger_path) {
+            .Ok(v) => v,
+            .Err(_) => empty_ledger(""),
+        }
+        assert blocked.record(mig(1, "one"), 100) is .Err(_)
+        assert !std.sys.Fs.exists(ledger_path)?
+        // A 255-byte leaf is legal, but .<leaf>.lock would exceed
+        // NAME_MAX: ledger and restore lock the hashed stand-in.
+        let leaf = ""
+        let i: u64 = 0
+        loop {
+            if i >= 255 { break }
+            leaf.push("l")
+            i = i + 1
+        }
+        let long_ledger = "${root}/../${leaf}"
+        let ledger = match Ledger.open_or_create(long_ledger) {
+            .Ok(v) => v,
+            .Err(_) => empty_ledger(""),
+        }
+        assert ledger.record(mig(1, "one"), 100) is .Ok(_)
+        assert std.sys.Fs.exists(
+            "${root}/../.dbtools-lock-${sha256_hex_str(leaf)}.lock")?
+        let reopened = match Ledger.open(long_ledger) {
+            .Ok(v) => v,
+            .Err(_) => empty_ledger(""),
+        }
+        assert reopened.entries.len() == 1
+        let _ = ok_manifest(snapshot_create(root, "s1", src, 100))
+        let long_target = "${root}/../${leaf.replace("l", "t")}"
+        assert restore(root, "s1", long_target, false) is .Ok(_)
+        assert std.sys.Fs.exists(long_target)?
+    }
 }

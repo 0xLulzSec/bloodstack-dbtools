@@ -9,12 +9,43 @@ namespace bloodstack_dbtools
 //   bloodstack-dbtools verify   <root> <name>
 //   bloodstack-dbtools list     <root>
 //   bloodstack-dbtools delete   <root> <name>
-//   bloodstack-dbtools prune    <root> <kind|-> <keep>
+//   bloodstack-dbtools prune    <root> <kind|-> <keep> [--all]
 //   bloodstack-dbtools sha256   <file>
 //   bloodstack-dbtools diff     <before.sql> <after.sql>
 //   bloodstack-dbtools ledger   <ledger-file> list
+//   bloodstack-dbtools ledger   <ledger-file> begin  <version> <name> <sql-file>
+//   bloodstack-dbtools ledger   <ledger-file> commit <version> <name> <sql-file>
+//   bloodstack-dbtools ledger   <ledger-file> abort  <version>
 //   bloodstack-dbtools ledger   <ledger-file> record <version> <name> <sql-file>
 //   bloodstack-dbtools ledger   <ledger-file> rollback <version>
+//
+// Exit codes are part of the interface, for scripts and CI:
+//   0  success (diff: schemas identical)
+//   1  operational error (message on stderr)
+//   2  usage error (message + usage on stderr)
+//   3  check failed: verify FAILED, broken list entries, delete or
+//      rollback of something absent, diff found differences
+// A global --json flag before the command prints one JSON object
+// {"ok":bool,"code":N,"output":"...","error":"..."} on stdout instead
+// of the plain streams; the exit code is unchanged.
+
+priv struct CliResult {
+    code: u8
+    out: str
+    err: str
+}
+
+priv fn cli_ok(move out: str) -> CliResult {
+    CliResult { code: 0, out: out, err: "" }
+}
+
+priv fn cli_fail(code: u8, move err: str) -> CliResult {
+    CliResult { code: code, out: "", err: err }
+}
+
+priv fn cli_error(e: str) -> CliResult {
+    cli_fail(1, "error: ${e}\n")
+}
 
 priv fn usage() -> str {
     "usage:
@@ -25,11 +56,17 @@ priv fn usage() -> str {
   verify   <root> <name>
   list     <root>
   delete   <root> <name>
-  prune    <root> <kind|-> <keep>
+  prune    <root> <kind|-> <keep> [--all]
   sha256   <file>
   diff     <before.sql> <after.sql>
-  ledger   <ledger-file> list|record <version> <name> <sql-file>|rollback <version>
+  ledger   <ledger-file> list
+  ledger   <ledger-file> begin|commit|record <version> <name> <sql-file>
+  ledger   <ledger-file> abort|rollback <version>
 "
+}
+
+priv fn cli_usage() -> CliResult {
+    cli_fail(2, usage())
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -42,139 +79,248 @@ priv fn print_manifest(m: Manifest) -> str {
     "${m.kind} ${m.name} created_ms=${m.created_ms} size=${m.db_size} sha256=${m.db_sha256}\n"
 }
 
-pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let args = std.os.args()
-    if args.is_empty() {
-        std.sys.Stdio.write_out(usage())?
-        return
+    let json = !args.is_empty() && args[0] == "--json"
+    let rest = if json { args.slice(1, args.len()) } else { args }
+    let result = if rest.is_empty() {
+        cli_usage()
+    } else {
+        run(rest[0], rest)
     }
-    let cmd = args[0]
-    let out = run(cmd, args)
-    std.sys.Stdio.write_out(out)?
+    if json {
+        std.sys.Stdio.write_out("${render_json(result)}\n")?
+    } else {
+        if !result.out.is_empty() {
+            std.sys.Stdio.write_out(result.out)?
+        }
+        if !result.err.is_empty() {
+            std.sys.Stdio.eprintln(strip_trailing_newline(result.err))
+        }
+    }
+    result.code
 }
 
-priv fn run(cmd: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn strip_trailing_newline(s: str) -> str {
+    if s.ends_with("\n") { return s[0..s.len() - 1].clone() }
+    s.clone()
+}
+
+priv fn render_json(result: CliResult) -> str {
+    let ok = if result.code == 0 { "true" } else { "false" }
+    "{\"ok\":${ok},\"code\":${result.code},\"output\":\"${json_escape(result.out)}\",\"error\":\"${json_escape(result.err)}\"}"
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b < 32 {
+            out.push("\\u00")
+            out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+            out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+        } else {
+            out.push(s[i..i + 1])
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn run(cmd: str, args: Vec<str>) -> CliResult needs { std.sys.Fs, std.sys.Clock } {
     if cmd == "snapshot" || cmd == "backup" {
-        if args.len() != 4 { return usage() }
+        if args.len() != 4 { return cli_usage() }
         let result = if cmd == "snapshot" {
             snapshot_create(args[1], args[2], args[3], now_ms())
         } else {
             backup_create(args[1], args[2], args[3], now_ms())
         }
         return match result {
-            .Ok(m) => print_manifest(m),
-            .Err(e) => "error: ${e}\n",
+            .Ok(m) => cli_ok(print_manifest(m)),
+            .Err(e) => cli_error(e),
         }
     }
     if cmd == "branch" {
-        if args.len() != 4 { return usage() }
+        if args.len() != 4 { return cli_usage() }
         return match branch_create(args[1], args[2], args[3], now_ms()) {
-            .Ok(m) => print_manifest(m),
-            .Err(e) => "error: ${e}\n",
+            .Ok(m) => cli_ok(print_manifest(m)),
+            .Err(e) => cli_error(e),
         }
     }
     if cmd == "restore" {
-        if args.len() < 4 || args.len() > 5 { return usage() }
-        let overwrite = args.len() == 5 && args[4] == "--overwrite"
+        if args.len() < 4 || args.len() > 5 { return cli_usage() }
+        if args.len() == 5 && args[4] != "--overwrite" { return cli_usage() }
+        let overwrite = args.len() == 5
         return match restore(args[1], args[2], args[3], overwrite) {
-            .Ok(m) => "restored ${m.name} -> ${args[3]} sha256=${m.db_sha256}\n",
-            .Err(e) => "error: ${e}\n",
+            .Ok(m) => cli_ok("restored ${m.name} -> ${args[3]} sha256=${m.db_sha256}\n"),
+            .Err(e) => cli_error(e),
         }
     }
     if cmd == "verify" {
-        if args.len() != 3 { return usage() }
+        if args.len() != 3 { return cli_usage() }
         return match verify(args[1], args[2]) {
             .Ok(report) => if report.ok {
-                "ok ${report.name}\n"
+                cli_ok("ok ${report.name}\n")
             } else {
-                "FAILED ${report.name}\n${std.text.join(report.problems, "\n")}\n"
+                cli_fail(3, "FAILED ${report.name}\n${std.text.join(report.problems, "\n")}\n")
             },
-            .Err(e) => "error: ${e}\n",
+            .Err(e) => cli_error(e),
         }
     }
     if cmd == "list" {
-        if args.len() != 2 { return usage() }
-        return match list_snapshots(args[1]) {
-            .Ok(items) => {
+        if args.len() != 2 { return cli_usage() }
+        return match list_snapshots_detailed(args[1]) {
+            .Ok(listing) => {
                 let out = ""
-                for m in items { out.push(print_manifest(m)) }
-                if out.is_empty() { "(none)\n" } else { out }
+                for m in listing.manifests { out.push(print_manifest(m)) }
+                if out.is_empty() && listing.problems.is_empty() {
+                    out = "(none)\n"
+                }
+                if listing.problems.is_empty() {
+                    cli_ok(out)
+                } else {
+                    CliResult {
+                        code: 3, out: out,
+                        err: "broken entries:\n${std.text.join(listing.problems, "\n")}\n",
+                    }
+                }
             },
-            .Err(e) => "error: ${e}\n",
+            .Err(e) => cli_error(e),
         }
     }
     if cmd == "delete" {
-        if args.len() != 3 { return usage() }
+        if args.len() != 3 { return cli_usage() }
         return match snapshot_delete(args[1], args[2]) {
-            .Ok(true) => "deleted ${args[2]}\n",
-            .Ok(false) => "not found: ${args[2]}\n",
-            .Err(e) => "error: ${e}\n",
+            .Ok(true) => cli_ok("deleted ${args[2]}\n"),
+            .Ok(false) => cli_fail(3, "not found: ${args[2]}\n"),
+            .Err(e) => cli_error(e),
         }
     }
     if cmd == "prune" {
-        if args.len() != 4 { return usage() }
-        let keep: u64 = try { std.num.parse_u64(args[3])? } catch { _ => return usage() }
+        if args.len() < 4 || args.len() > 5 { return cli_usage() }
+        let all = args.len() == 5 && args[4] == "--all"
+        if args.len() == 5 && !all { return cli_usage() }
+        let keep: u64 = try { std.num.parse_u64(args[3])? } catch { _ => return cli_usage() }
+        if keep == 0 && !all {
+            return cli_fail(2, "error: prune keep=0 deletes everything; pass --all to confirm\n${usage()}")
+        }
+        if keep > 0 && all { return cli_usage() }
         let kind = if args[2] == "-" { "" } else { args[2].clone() }
-        return match prune(args[1], kind, keep) {
+        let result = if all {
+            prune_all(args[1], kind, now_ms())
+        } else {
+            prune(args[1], kind, keep, now_ms())
+        }
+        return match result {
             .Ok(deleted) => if deleted.is_empty() {
-                "pruned: (none)\n"
+                cli_ok("pruned: (none)\n")
             } else {
-                "pruned: ${std.text.join(deleted, ", ")}\n"
+                cli_ok("pruned: ${std.text.join(deleted, ", ")}\n")
             },
-            .Err(e) => "error: ${e}\n",
+            .Err(e) => cli_error(e),
         }
     }
     if cmd == "sha256" {
-        if args.len() != 2 { return usage() }
+        if args.len() != 2 { return cli_usage() }
         return match file_sha256(args[1]) {
-            .Ok(sha) => "${sha}  ${args[1]}\n",
-            .Err(e) => "error: ${e}\n",
+            .Ok(sha) => cli_ok("${sha}  ${args[1]}\n"),
+            .Err(e) => cli_error(e),
         }
     }
     if cmd == "diff" {
-        if args.len() != 3 { return usage() }
-        let before: str = try { std.sys.Fs.read_text(args[1])? } catch { _ => return "error: cannot read ${args[1]}\n" }
-        let after: str = try { std.sys.Fs.read_text(args[2])? } catch { _ => return "error: cannot read ${args[2]}\n" }
-        return render_diff(diff_schema(before, after))
+        if args.len() != 3 { return cli_usage() }
+        let before: str = try { std.sys.Fs.read_text(args[1])? } catch { _ => return cli_error("cannot read ${args[1]}") }
+        let after: str = try { std.sys.Fs.read_text(args[2])? } catch { _ => return cli_error("cannot read ${args[2]}") }
+        let diff = match diff_schema(before, after) {
+            .Ok(v) => v,
+            .Err(e) => return cli_error(e),
+        }
+        let rendered = render_diff(diff)
+        return if diff.is_empty() {
+            cli_ok(rendered)
+        } else {
+            CliResult { code: 3, out: rendered, err: "" }
+        }
     }
     if cmd == "ledger" {
         return run_ledger(args)
     }
-    usage()
+    cli_usage()
 }
 
-priv fn run_ledger(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } {
-    if args.len() < 3 { return usage() }
-    let ledger = match Ledger.open(args[1]) {
-        .Ok(v) => v,
-        .Err(e) => return "error: ${e}\n",
-    }
+priv fn run_ledger(args: Vec<str>) -> CliResult needs { std.sys.Fs, std.sys.Clock } {
+    if args.len() < 3 { return cli_usage() }
     let action = args[2]
+    // Read/rollback/abort require an existing ledger (a typo'd path is
+    // an error, not an empty ledger); recording creates one.
+    let creates = action == "record" || action == "begin" || action == "commit"
+    let opened = if creates {
+        Ledger.open_or_create(args[1])
+    } else {
+        Ledger.open(args[1])
+    }
+    let ledger = match opened {
+        .Ok(v) => v,
+        .Err(e) => return cli_error(e),
+    }
     if action == "list" {
+        if args.len() != 3 { return cli_usage() }
         let out = ""
         for e in ledger.entries {
             out.push("${e.version}\t${e.name}\t${e.checksum}\t${e.applied_ms}\n")
         }
-        return if out.is_empty() { "(empty ledger)\n" } else { out }
+        match ledger.pending_intent() {
+            .Some(intent) => out.push("pending-intent\t${intent.version}\t${intent.name}\t${intent.checksum}\n"),
+            .None => {},
+        }
+        return cli_ok(if out.is_empty() { "(empty ledger)\n" } else { out })
     }
-    if action == "record" {
-        if args.len() != 6 { return usage() }
-        let version: u64 = try { std.num.parse_u64(args[3])? } catch { _ => return usage() }
-        let sql: str = try { std.sys.Fs.read_text(args[5])? } catch { _ => return "error: cannot read ${args[5]}\n" }
+    if action == "record" || action == "begin" || action == "commit" {
+        if args.len() != 6 { return cli_usage() }
+        let version: u64 = try { std.num.parse_u64(args[3])? } catch { _ => return cli_usage() }
+        let sql: str = try { std.sys.Fs.read_text(args[5])? } catch { _ => return cli_error("cannot read ${args[5]}") }
         let migration = Migration { version: version, name: args[4].clone(), sql: sql }
-        return match ledger.record(migration, now_ms()) {
-            .Ok(e) => "recorded ${e.version} ${e.name} ${e.checksum}\n",
-            .Err(e) => "error: ${e}\n",
+        let result = if action == "record" {
+            ledger.record(migration, now_ms())
+        } else if action == "begin" {
+            ledger.begin_apply(migration, now_ms())
+        } else {
+            ledger.commit_apply(migration, now_ms())
+        }
+        let verb = if action == "record" {
+            "recorded"
+        } else if action == "begin" {
+            "begun"
+        } else {
+            "committed"
+        }
+        return match result {
+            .Ok(e) => cli_ok("${verb} ${e.version} ${e.name} ${e.checksum}\n"),
+            .Err(e) => cli_error(e),
         }
     }
-    if action == "rollback" {
-        if args.len() != 4 { return usage() }
-        let version: u64 = try { std.num.parse_u64(args[3])? } catch { _ => return usage() }
-        return match ledger.record_rollback(version) {
-            .Ok(true) => "rolled back ${version}\n",
-            .Ok(false) => "not applied: ${version}\n",
-            .Err(e) => "error: ${e}\n",
+    if action == "rollback" || action == "abort" {
+        if args.len() != 4 { return cli_usage() }
+        let version: u64 = try { std.num.parse_u64(args[3])? } catch { _ => return cli_usage() }
+        let result = if action == "rollback" {
+            ledger.record_rollback(version, now_ms())
+        } else {
+            ledger.abort_apply(version, now_ms())
+        }
+        let verb = if action == "rollback" { "rolled back" } else { "aborted" }
+        return match result {
+            .Ok(true) => cli_ok("${verb} ${version}\n"),
+            .Ok(false) => cli_fail(3, "not applied: ${version}\n"),
+            .Err(e) => cli_error(e),
         }
     }
-    usage()
+    cli_usage()
 }

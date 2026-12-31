@@ -2,15 +2,25 @@ namespace bloodstack_dbtools
 
 // Diff of two SQLite schema dumps (the text of `.schema` /
 // `SELECT sql FROM sqlite_master`). Statements are split on top-level
-// semicolons (quotes respected), whitespace-normalized, and keyed by
-// object kind + name, so reformatting a dump does not produce a diff.
-// Changed tables also report added/removed column names.
+// semicolons with a real tokenizer: string literals, quoted and
+// bracket identifiers, line/block comments, and CREATE TRIGGER
+// bodies (BEGIN ...; ...; END, including CASE ... END inside) never
+// split early. Objects are keyed by (schema, kind, name) with SQLite
+// case-insensitive identifier comparison, and statement equality uses
+// a canonical form (comments stripped, keywords/identifiers folded,
+// IF NOT EXISTS / OR REPLACE ignored), so reformatting or recasing a
+// dump does not produce a diff. Changed tables also report
+// added/removed column names. A dump that does not lex to the end --
+// an unterminated quote, bracket identifier, block comment or
+// CREATE TRIGGER body -- is an error, never a silently truncated
+// schema: parse_schema/diff_schema return Result for exactly that.
 //
 // This is a textual diff, not a migration generator: it tells you what
 // changed between two dumps, it does not emit ALTER statements.
 
 pub struct SchemaObject {
     pub kind: str
+    pub schema: str
     pub name: str
     pub sql: str
     pub columns: Vec<str>
@@ -18,6 +28,7 @@ pub struct SchemaObject {
 
 pub struct SchemaChange {
     pub kind: str
+    pub schema: str
     pub name: str
     pub before: str
     pub after: str
@@ -35,69 +46,6 @@ pub fn SchemaDiff.is_empty(d: SchemaDiff) -> bool {
     d.added.is_empty() && d.removed.is_empty() && d.changed.is_empty()
 }
 
-// Split a dump into statements on semicolons outside quotes.
-priv fn split_statements(dump: str) -> Vec<str> {
-    let out = Vec.new<str>()
-    let start: u64 = 0
-    let i: u64 = 0
-    let quote: u8 = 0
-    loop {
-        if i >= dump.len() { break }
-        let b = dump.byte(i)
-        if quote != 0 {
-            if b == quote {
-                // '' is an escaped quote inside a string literal.
-                if quote == 39 && i + 1 < dump.len() && dump.byte(i + 1) == 39 {
-                    i = i + 2
-                    continue
-                }
-                quote = 0
-            }
-        } else if b == 39 || b == 34 || b == 96 {
-            quote = b
-        } else if b == 59 {
-            let stmt = dump[start..i].trim()
-            if !stmt.is_empty() { out.push(stmt) }
-            start = i + 1
-        }
-        i = i + 1
-    }
-    let tail = dump[start..dump.len()].trim()
-    if !tail.is_empty() { out.push(tail) }
-    out
-}
-
-priv fn normalize_sql(sql: str) -> str {
-    let out = ""
-    let i: u64 = 0
-    let pending_space = false
-    let quote: u8 = 0
-    loop {
-        if i >= sql.len() { break }
-        let b = sql.byte(i)
-        if quote != 0 {
-            out.push(sql[i..i + 1])
-            if b == quote { quote = 0 }
-            i = i + 1
-            continue
-        }
-        if b == 39 || b == 34 || b == 96 {
-            if pending_space && !out.is_empty() { out.push(" ") }
-            pending_space = false
-            quote = b
-            out.push(sql[i..i + 1])
-        } else if b == 32 || b == 9 || b == 10 || b == 13 {
-            pending_space = true
-        } else {
-            if pending_space && !out.is_empty() { out.push(" ") }
-            pending_space = false
-            out.push(sql[i..i + 1])
-        }
-        i = i + 1
-    }
-    out.trim()
-}
-
 priv fn upper(s: str) -> str {
     let buf = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -111,61 +59,1044 @@ priv fn upper(s: str) -> str {
     buf.to_str() ?? s.clone()
 }
 
-priv fn clean_name(token: str) -> str {
-    let name = "${token.trim()}"
-    // schema.name -> name
-    let dot: i64 = -1
+priv fn is_word_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_word_start(b) || (b >= 48 && b <= 57) || b == 36
+}
+
+// If a comment starts at `i`, return the index just past it; else 0.
+// `--` runs to end of line, `/* ... */` to its close (or EOF).
+// (end, unterminated): a block comment that runs to EOF without its
+// close is unterminated, which split_statements refuses -- it would
+// otherwise swallow every following object and diff as "no change".
+priv fn comment_scan(s: str, i: u64) -> (u64, bool) {
+    if i + 1 < s.len() && s.byte(i) == 47 && s.byte(i + 1) == 42 {
+        let j = i + 2
+        loop {
+            if j + 1 >= s.len() { return (s.len(), true) }
+            if s.byte(j) == 42 && s.byte(j + 1) == 47 {
+                return (j + 2, false)
+            }
+            j = j + 1
+        }
+    }
+    (comment_end(s, i), false)
+}
+
+priv fn comment_end(s: str, i: u64) -> u64 {
+    if i + 1 >= s.len() { return 0 }
+    if s.byte(i) == 45 && s.byte(i + 1) == 45 {
+        let j = i + 2
+        loop {
+            if j >= s.len() { return j }
+            if s.byte(j) == 10 { return j }
+            j = j + 1
+        }
+    }
+    if s.byte(i) == 47 && s.byte(i + 1) == 42 {
+        let j = i + 2
+        loop {
+            if j + 1 >= s.len() { return s.len() }
+            if s.byte(j) == 42 && s.byte(j + 1) == 47 { return j + 2 }
+            j = j + 1
+        }
+    }
+    0
+}
+
+// Split a dump into statements on semicolons outside quotes, bracket
+// identifiers and comments. Inside a CREATE TRIGGER body, semicolons
+// separate body statements, not schema objects: BEGIN opens the body
+// (only counted for a CREATE ... TRIGGER statement, so a bare
+// BEGIN TRANSACTION still splits normally), CASE/END pairs inside the
+// body nest, and the body's closing END returns to top level.
+priv fn split_statements(dump: str) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
     let i: u64 = 0
     let quote: u8 = 0
+    let bracket = false
+    let stmt_words = Vec.new<str>()
+    let trigger_depth: u64 = 0
+    let case_depth: u64 = 0
+    // Previous significant token (comments/whitespace do not count):
+    // a word in prev_word, or a punctuation/quote byte in prev_char.
+    // This is what tells a column named `end`/`case` apart from the
+    // keywords inside a trigger body.
+    let prev_word = ""
+    let prev_char: u8 = 0
+    let quote_start: u64 = 0
+    let bracket_start: u64 = 0
     loop {
-        if i >= name.len() { break }
-        let b = name.byte(i)
+        if i >= dump.len() { break }
+        let b = dump.byte(i)
         if quote != 0 {
-            if b == quote { quote = 0 }
-        } else if b == 34 || b == 96 || b == 91 {
-            quote = if b == 91 { 93 } else { b }
-        } else if b == 46 {
-            dot = i.to_i64()
+            if b == quote {
+                if i + 1 < dump.len() && dump.byte(i + 1) == quote {
+                    i = i + 2
+                    continue
+                }
+                quote = 0
+            }
+            i = i + 1
+            continue
+        }
+        if bracket {
+            if b == 93 { bracket = false }
+            i = i + 1
+            continue
+        }
+        let scanned = comment_scan(dump, i)
+        if scanned.0 > 0 {
+            if scanned.1 {
+                return .Err("unterminated block comment at byte ${i} in schema dump")
+            }
+            i = scanned.0
+            continue
+        }
+        if b == 39 || b == 34 || b == 96 {
+            quote = b
+            quote_start = i
+            prev_word = ""
+            prev_char = b
+            i = i + 1
+            continue
+        }
+        if b == 91 {
+            bracket = true
+            bracket_start = i
+            prev_word = ""
+            prev_char = b
+            i = i + 1
+            continue
+        }
+        if is_word_start(b) {
+            let j = i
+            loop {
+                if j >= dump.len() || !is_word_byte(dump.byte(j)) { break }
+                j = j + 1
+            }
+            let word = upper(dump[i..j].clone())
+            if stmt_words.len() < 6 { stmt_words.push(word.clone()) }
+            if word == "BEGIN" && trigger_depth == 0 && is_trigger_stmt(stmt_words) {
+                trigger_depth = 1
+            } else if word == "CASE" && trigger_depth > 0
+                && case_is_expression(dump, j) {
+                case_depth = case_depth + 1
+            } else if word == "END" && trigger_depth > 0
+                && !end_is_identifier(prev_word, prev_char) {
+                if case_depth > 0 {
+                    case_depth = case_depth - 1
+                } else if (prev_char == 59 || prev_word == "BEGIN")
+                    && (j >= dump.len() || next_significant_is(dump, j, 59)) {
+                    // The body's closing END stands at statement
+                    // start (after the last body ';') and is followed
+                    // by ';' (comments may intervene) or EOF. A bare
+                    // `SELECT end;` in the body is a column: its prev
+                    // token is SELECT, so it never closes the body.
+                    trigger_depth = 0
+                }
+            }
+            prev_word = word
+            prev_char = 0
+            i = j
+            continue
+        }
+        if b == 59 && trigger_depth == 0 {
+            let stmt = dump[start..i].trim()
+            if !stmt.is_empty() { out.push(stmt) }
+            start = i + 1
+            stmt_words.clear()
+            case_depth = 0
+            prev_word = ""
+            prev_char = 0
+            i = i + 1
+            continue
+        }
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            prev_word = ""
+            prev_char = b
         }
         i = i + 1
     }
-    if dot >= 0 { name = "${name[(dot + 1).to_u64()..name.len()]}" }
+    if quote != 0 {
+        let what = if quote == 39 { "string literal" }
+            else if quote == 34 { "double-quoted identifier/string" }
+            else { "backtick-quoted identifier" }
+        return .Err("unterminated ${what} at byte ${quote_start} in schema dump")
+    }
+    if bracket {
+        return .Err("unterminated bracket identifier at byte ${bracket_start} in schema dump")
+    }
+    if trigger_depth > 0 {
+        return .Err("unterminated CREATE TRIGGER body (BEGIN without closing END) in schema dump")
+    }
+    let tail = dump[start..dump.len()].trim()
+    if !tail.is_empty() { out.push(tail) }
+    .Ok(out)
+}
+
+// An END whose previous token expects an expression or a name is a
+// column/table named `end`, not a keyword: SELECT end, THEN end,
+// FROM end, x = end, VALUES (end), a, end. A keyword END follows a
+// complete expression (word, number, literal, closing paren) or
+// stands at statement start.
+priv fn end_is_identifier(prev_word: str, prev_char: u8) -> bool {
+    if prev_char != 0 {
+        return prev_char == 61 || prev_char == 60 || prev_char == 62
+            || prev_char == 43 || prev_char == 45 || prev_char == 42
+            || prev_char == 47 || prev_char == 37 || prev_char == 40
+            || prev_char == 44 || prev_char == 46
+    }
+    for kw in ["THEN", "ELSE", "WHEN", "AND", "OR", "NOT", "SELECT",
+        "WHERE", "ON", "BY", "IN", "IS", "LIKE", "BETWEEN", "CASE",
+        "FROM", "JOIN", "INTO", "UPDATE", "UNION", "ALL", "DISTINCT"] {
+        if prev_word == kw { return true }
+    }
+    false
+}
+
+// A CASE that opens an expression is followed by WHEN or by an
+// operand (word, literal, number, paren). A column/table named
+// `case` is followed by FROM/WHERE/comma/operator/... instead:
+// SELECT case FROM t, INSERT INTO t (case), SET case = 1.
+priv fn case_is_expression(s: str, from: u64) -> bool {
+    let i = skip_space_comments(s, from)
+    if i >= s.len() { return false }
+    let b = s.byte(i)
+    if b == 39 || b == 34 || b == 96 || b == 91 || b == 40 { return true }
+    if b >= 48 && b <= 57 { return true }
+    if !is_word_start(b) { return false }
+    let j = i
+    loop {
+        if j >= s.len() || !is_word_byte(s.byte(j)) { break }
+        j = j + 1
+    }
+    let word = upper(s[i..j].clone())
+    for kw in ["FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "HAVING",
+        "JOIN", "ON", "AND", "OR", "THEN", "ELSE", "END", "AS",
+        "UNION", "INTERSECT", "EXCEPT", "VALUES", "SET", "INTO",
+        "IN", "IS", "LIKE", "BETWEEN", "NOT", "ASC", "DESC",
+        "RETURNING", "WINDOW"] {
+        if word == kw { return false }
+    }
+    true
+}
+
+priv fn skip_space_comments(s: str, from: u64) -> u64 {
+    let i = from
+    loop {
+        if i >= s.len() { return i }
+        let b = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1
+            continue
+        }
+        let cend = comment_end(s, i)
+        if cend > 0 {
+            i = cend
+            continue
+        }
+        return i
+    }
+}
+
+priv fn is_trigger_stmt(words: Vec<str>) -> bool {
+    if words.is_empty() || words[0] != "CREATE" { return false }
+    for w in words {
+        if w == "TRIGGER" { return true }
+        if w == "TABLE" || w == "INDEX" || w == "VIEW" { return false }
+    }
+    false
+}
+
+// Next significant byte (whitespace and comments skipped) is `want`:
+// the trigger body's closing END may carry a comment before its ';'.
+priv fn next_significant_is(s: str, from: u64, want: u8) -> bool {
+    let i = skip_space_comments(s, from)
+    i < s.len() && s.byte(i) == want
+}
+
+// Whitespace-normalized statement text: comments removed, runs of
+// whitespace outside quotes collapsed to one space, quoted content
+// (including doubled-quote escapes and brackets) preserved exactly.
+priv fn normalize_sql(sql: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let pending_space = false
+    let quote: u8 = 0
+    let bracket = false
+    loop {
+        if i >= sql.len() { break }
+        let b = sql.byte(i)
+        if quote != 0 || bracket {
+            out.push(sql[i..i + 1])
+            if bracket {
+                if b == 93 { bracket = false }
+            } else if b == quote {
+                if i + 1 < sql.len() && sql.byte(i + 1) == quote {
+                    out.push(sql[i + 1..i + 2])
+                    i = i + 1
+                } else {
+                    quote = 0
+                }
+            }
+            i = i + 1
+            continue
+        }
+        let cend = comment_end(sql, i)
+        if cend > 0 {
+            pending_space = true
+            i = cend
+            continue
+        }
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            pending_space = true
+            i = i + 1
+            continue
+        }
+        if pending_space && !out.is_empty() { out.push(" ") }
+        pending_space = false
+        if b == 39 || b == 34 || b == 96 { quote = b }
+        if b == 91 { bracket = true }
+        out.push(sql[i..i + 1])
+        i = i + 1
+    }
+    let trimmed = out.trim()
+    if trimmed.ends_with(";") {
+        return trimmed[0..trimmed.len() - 1].trim()
+    }
+    trimmed
+}
+
+// Canonical form for equality: tokens joined by single spaces, words
+// and quoted identifiers case-folded (SQLite identifiers are
+// case-insensitive), string literals preserved byte-exact. Spelling
+// that is not identity is dropped only in the object head, where it
+// belongs: OR REPLACE after CREATE, IF NOT EXISTS after the kind,
+// and a main./temp. qualifier on the object name itself. The same
+// spellings in a view/trigger body stay significant -- `FROM temp.t`
+// and `FROM t` can be different tables (temp shadows main), so
+// dropping the qualifier there would hide a real change.
+priv fn canonical_sql(sql: str) -> str {
+    let normalized = normalize_sql(sql)
+    // Statement kind + (for a table) its own columns: double-quoted
+    // tokens fold by SQLite's DQS rule, which needs to know whether
+    // the name is one of this table's columns (see canonical_tokens).
+    let head = sql_tokens(normalized)
+    let kind = ""
+    let hi: u64 = 1
+    loop {
+        if hi >= head.len() { break }
+        let kw = upper(head[hi])
+        if kw == "TABLE" || kw == "INDEX" || kw == "VIEW" || kw == "TRIGGER" {
+            kind = kw
+            break
+        }
+        if kw != "TEMP" && kw != "TEMPORARY" && kw != "UNIQUE"
+            && kw != "VIRTUAL" && kw != "OR" && kw != "REPLACE" {
+            break
+        }
+        hi = hi + 1
+    }
+    let own_columns = if kind == "TABLE" {
+        table_columns(normalized)
+    } else {
+        Vec.new<str>()
+    }
+    let tokens = canonical_tokens(normalized, kind, own_columns)
+    let drop = Vec.new<bool>()
+    for _t in tokens { drop.push(false) }
+    if !tokens.is_empty() && tokens[0] == "CREATE" {
+        let i: u64 = 1
+        loop {
+            if i >= tokens.len() { break }
+            if tokens[i] == "OR" && i + 1 < tokens.len()
+                && tokens[i + 1] == "REPLACE" {
+                drop[i] = true
+                drop[i + 1] = true
+                i = i + 2
+                continue
+            }
+            if tokens[i] == "TEMP" || tokens[i] == "TEMPORARY" {
+                // Schema identity is in the object key, not the text:
+                // CREATE TEMP TABLE t and CREATE TABLE temp.t spell
+                // the same object.
+                drop[i] = true
+                i = i + 1
+                continue
+            }
+            if tokens[i] == "UNIQUE" || tokens[i] == "VIRTUAL" {
+                i = i + 1
+                continue
+            }
+            break
+        }
+        // tokens[i] is the kind (TABLE/INDEX/VIEW/TRIGGER).
+        i = i + 1
+        if i + 2 < tokens.len() && tokens[i] == "IF"
+            && tokens[i + 1] == "NOT" && tokens[i + 2] == "EXISTS" {
+            drop[i] = true
+            drop[i + 1] = true
+            drop[i + 2] = true
+            i = i + 3
+        }
+        if i + 1 < tokens.len()
+            && (tokens[i] == "MAIN" || tokens[i] == "TEMP")
+            && tokens[i + 1] == "." {
+            drop[i] = true
+            drop[i + 1] = true
+        }
+    }
+    let kept = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= tokens.len() { break }
+        if !drop[i] { kept.push(tokens[i].clone()) }
+        i = i + 1
+    }
+    std.text.join(kept, " ")
+}
+
+// Canonical tokens. Beyond keyword/identifier folding this folds
+// the two spellings SQLite itself treats as one value:
+//
+// * Numeric literals, by exact value AND storage class: 01, 1 and
+//   0x1 are one integer; 1.50, 1.5, .5e1 and 15e-1 are one real;
+//   but 1 and 1.0 stay distinct (typeof differs, e.g. in a view).
+//   A unary sign in operand position folds into the literal
+//   (DEFAULT +1 == DEFAULT 1, DEFAULT -0 == DEFAULT 0). Real
+//   normalization is exact decimal, never binary float, so two
+//   spellings that merely round to the same double stay distinct
+//   (a false diff, never a false equality). Exponents beyond
+//   +-100000 fold together: SQLite already collapses those to
+//   Inf/0.0.
+// * Double-quoted tokens, by SQLite's DQS rule: "abc" is an
+//   identifier where an identifier belongs (object/column name,
+//   after a dot, alias, REFERENCES/KEY column list, a column of
+//   this CREATE TABLE in CHECK/GENERATED), a string literal where
+//   no column can stand (bare DEFAULT "abc" == DEFAULT 'abc', and
+//   a non-column name inside this table's CHECK/GENERATED), with
+//   string case preserved exactly. In a view/trigger/index body
+//   the referenced columns are not in the statement, so an
+//   ambiguous "abc" keeps its exact spelling as its own token:
+//   it never false-equals the column abc, the string 'abc' or the
+//   case variant "ABC" (it may false-diff against an equivalent
+//   bare/string spelling -- the safe direction). Backtick and
+//   bracket quoting have no string fallback in SQLite and always
+//   fold as identifiers.
+priv fn canonical_tokens(
+    sql: str, kind: str, own_columns: Vec<str>,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    let prev_word = ""
+    let prev2_word = ""
+    let prev_char: u8 = 0
+    let depth: u64 = 0
+    let in_def_list = false
+    let def_start = false
+    let def_stage: u64 = 0
+    let ident_paren_depths = Vec.new<u64>()
+    let on_pending = false
+    let on_seen = false
+    loop {
+        if i >= sql.len() { break }
+        let b = sql.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1
+            continue
+        }
+        let at_def_start = def_start
+        def_start = false
+        if b == 39 {
+            // String literal: exact bytes, '' escape included.
+            let j = quoted_end(sql, i, 39)
+            out.push(sql[i..j].clone())
+            prev2_word = prev_word.clone()
+            prev_word = ""
+            prev_char = 39
+            i = j
+            continue
+        }
+        if b == 34 {
+            let j = quoted_end(sql, i, 34)
+            let content = clean_name_part(sql[i..j])
+            let folded = upper(content)
+            let own = kind == "TABLE" && is_own_column(own_columns, folded)
+            let next = skip_space_comments(sql, j)
+            let ident_position = at_def_start
+                || (in_def_list && depth == 1 && def_stage == 1)
+                || prev_char == 46
+                || (next < sql.len() && sql.byte(next) == 46)
+                || on_pending
+                || in_ident_paren(ident_paren_depths, depth)
+                || is_ident_prev_word(prev_word)
+                || own
+            if ident_position {
+                out.push(quoted_ident_token(sql[i..j]))
+            } else if prev_word == "DEFAULT" || kind == "TABLE" {
+                out.push("'${content.replace("'", "''")}'")
+            } else {
+                out.push("\"${content.replace("\"", "\"\"")}\"")
+            }
+            prev2_word = prev_word.clone()
+            prev_word = ""
+            prev_char = 34
+            on_pending = false
+            if in_def_list && depth == 1 && def_stage < 2 {
+                def_stage = def_stage + 1
+            }
+            i = j
+            continue
+        }
+        if b == 96 || b == 91 {
+            let j = if b == 96 { quoted_end(sql, i, 96) } else { bracket_end(sql, i) }
+            out.push(quoted_ident_token(sql[i..j]))
+            prev2_word = prev_word.clone()
+            prev_word = ""
+            prev_char = b
+            on_pending = false
+            if in_def_list && depth == 1 && def_stage < 2 {
+                def_stage = def_stage + 1
+            }
+            i = j
+            continue
+        }
+        if is_digit(b) || (b == 46 && i + 1 < sql.len() && is_digit(sql.byte(i + 1))) {
+            let scanned = canonical_number(sql, i, false)
+            out.push(scanned.0)
+            prev2_word = prev_word.clone()
+            prev_word = ""
+            prev_char = 48
+            on_pending = false
+            i = scanned.1
+            continue
+        }
+        if (b == 43 || b == 45) && operand_expected(prev_word, prev_char, out.is_empty())
+            && i + 1 < sql.len()
+            && (is_digit(sql.byte(i + 1))
+                || (sql.byte(i + 1) == 46 && i + 2 < sql.len()
+                    && is_digit(sql.byte(i + 2)))) {
+            let scanned = canonical_number(sql, i + 1, b == 45)
+            out.push(scanned.0)
+            prev2_word = prev_word.clone()
+            prev_word = ""
+            prev_char = 48
+            on_pending = false
+            i = scanned.1
+            continue
+        }
+        if is_word_start(b) {
+            let j = i
+            loop {
+                if j >= sql.len() || !is_word_byte(sql.byte(j)) { break }
+                j = j + 1
+            }
+            // Blob literal X'AB': hex case is spelling, not identity.
+            if j == i + 1 && (b == 88 || b == 120)
+                && j < sql.len() && sql.byte(j) == 39 {
+                let k = quoted_end(sql, j, 39)
+                out.push("X${upper(sql[j..k].clone())}")
+                prev2_word = prev_word.clone()
+                prev_word = ""
+                prev_char = 39
+                on_pending = false
+                i = k
+                continue
+            }
+            let word = upper(sql[i..j].clone())
+            out.push(word.clone())
+            prev2_word = prev_word.clone()
+            prev_word = word.clone()
+            prev_char = 0
+            if word == "ON" && !on_seen
+                && (kind == "INDEX" || kind == "TRIGGER") {
+                // CREATE INDEX i ON t / CREATE TRIGGER .. ON t: the
+                // next name is the table, an identifier position.
+                // Later ONs are join conditions, ambiguous again.
+                on_pending = true
+                on_seen = true
+            } else {
+                on_pending = false
+            }
+            if in_def_list && depth == 1 && def_stage < 2 {
+                def_stage = def_stage + 1
+            }
+            i = j
+            continue
+        }
+        // Punctuation, one byte per token.
+        out.push(sql[i..i + 1].clone())
+        if b == 40 {
+            depth = depth + 1
+            if kind == "TABLE" && !own_columns.is_empty()
+                && depth == 1 && !in_def_list {
+                in_def_list = true
+                def_start = true
+                def_stage = 0
+            } else if prev_word == "KEY" || prev_word == "UNIQUE"
+                || prev2_word == "INTO" || prev2_word == "REFERENCES"
+                || prev2_word == "ON" {
+                ident_paren_depths.push(depth)
+            }
+        } else if b == 41 {
+            if ident_paren_depths.len() > 0
+                && ident_paren_depths[ident_paren_depths.len() - 1] == depth {
+                let kept = Vec.new<u64>()
+                let k: u64 = 0
+                loop {
+                    if k + 1 >= ident_paren_depths.len() { break }
+                    kept.push(ident_paren_depths[k])
+                    k = k + 1
+                }
+                ident_paren_depths = kept
+            }
+            if depth > 0 { depth = depth - 1 }
+            if depth == 0 { in_def_list = false }
+        } else if b == 44 && in_def_list && depth == 1 {
+            def_start = true
+            def_stage = 0
+        }
+        prev2_word = prev_word.clone()
+        prev_word = ""
+        prev_char = b
+        on_pending = false
+        i = i + 1
+    }
+    out
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_own_column(columns: Vec<str>, folded_name: str) -> bool {
+    for col in columns {
+        if upper(col) == folded_name { return true }
+    }
+    false
+}
+
+priv fn in_ident_paren(depths: Vec<u64>, depth: u64) -> bool {
+    for d in depths {
+        if d == depth { return true }
+    }
+    false
+}
+
+// Words after which a double-quoted token can only be a name.
+priv fn is_ident_prev_word(word: str) -> bool {
+    for kw in ["TABLE", "INDEX", "VIEW", "TRIGGER", "FROM", "JOIN",
+        "INTO", "UPDATE", "REFERENCES", "AS", "SET", "CONSTRAINT",
+        "COLLATE", "EXISTS"] {
+        if word == kw { return true }
+    }
+    false
+}
+
+// A sign right after one of these starts a signed literal, not a
+// binary operator: DEFAULT -1, x > +1, THEN -1, (-1), , -1.
+priv fn operand_expected(prev_word: str, prev_char: u8, at_start: bool) -> bool {
+    if at_start { return true }
+    if prev_char != 0 {
+        return prev_char == 40 || prev_char == 44 || prev_char == 61
+            || prev_char == 60 || prev_char == 62 || prev_char == 43
+            || prev_char == 45 || prev_char == 42 || prev_char == 47
+            || prev_char == 37 || prev_char == 124 || prev_char == 33
+            || prev_char == 126
+    }
+    for kw in ["DEFAULT", "THEN", "ELSE", "WHEN", "AND", "OR", "NOT",
+        "SELECT", "WHERE", "CASE", "BETWEEN", "IN", "IS", "LIKE",
+        "RETURNING", "VALUES", "HAVING", "ON"] {
+        if prev_word == kw { return true }
+    }
+    false
+}
+
+// One numeric literal at `i` (sign already consumed by the caller),
+// returned as (canonical token, index just past it). See the
+// canonical_tokens header for the folding rules.
+priv fn canonical_number(sql: str, i: u64, neg: bool) -> (str, u64) {
+    // Hexadecimal integer: SQLite reads it as a signed 64-bit value
+    // (0xFFFFFFFFFFFFFFFF is -1), so fold to that decimal.
+    if sql.byte(i) == 48 && i + 2 < sql.len()
+        && (sql.byte(i + 1) == 120 || sql.byte(i + 1) == 88)
+        && is_hex_digit(sql.byte(i + 2)) {
+        let j = i + 2
+        loop {
+            if j >= sql.len() || !is_hex_digit(sql.byte(j)) { break }
+            j = j + 1
+        }
+        let digits = strip_leading_zeros(upper(sql[i + 2..j].clone()))
+        if digits.len() > 16 {
+            // Too big for SQLite to accept at all; keep it distinct.
+            let token = "0X${digits}"
+            if neg { return ("-${token}", j) }
+            return (token, j)
+        }
+        let value: u64 = 0
+        let k: u64 = 0
+        loop {
+            if k >= digits.len() { break }
+            value = value * 16 + hex_value(digits.byte(k))
+            k = k + 1
+        }
+        let token = if value <= 9223372036854775807 {
+            "${value}"
+        } else {
+            "-${18446744073709551615 - value + 1}"
+        }
+        return (apply_sign(token, neg), j)
+    }
+    let j = i
+    loop {
+        if j >= sql.len() || !is_digit(sql.byte(j)) { break }
+        j = j + 1
+    }
+    let int_part = sql[i..j].clone()
+    let frac_part = ""
+    let is_real = false
+    if j < sql.len() && sql.byte(j) == 46 {
+        // A dot joins the literal (1. / 1.5 / .5) unless it starts a
+        // second dotted part, which is not a literal at all.
+        is_real = true
+        j = j + 1
+        let frac_start = j
+        loop {
+            if j >= sql.len() || !is_digit(sql.byte(j)) { break }
+            j = j + 1
+        }
+        frac_part = sql[frac_start..j].clone()
+    }
+    let exponent: i64 = 0
+    if j < sql.len() && (sql.byte(j) == 101 || sql.byte(j) == 69) {
+        let k = j + 1
+        let exp_neg = false
+        if k < sql.len() && (sql.byte(k) == 43 || sql.byte(k) == 45) {
+            exp_neg = sql.byte(k) == 45
+            k = k + 1
+        }
+        if k < sql.len() && is_digit(sql.byte(k)) {
+            is_real = true
+            let value: i64 = 0
+            loop {
+                if k >= sql.len() || !is_digit(sql.byte(k)) { break }
+                if value < 100000 {
+                    value = value * 10 + (sql.byte(k) - 48).to_i64()
+                }
+                k = k + 1
+            }
+            exponent = if exp_neg { 0 - value } else { value }
+            j = k
+        }
+    }
+    if !is_real {
+        let digits = strip_leading_zeros(int_part)
+        if digits.is_empty() { return ("0", j) }
+        if neg { return ("-${digits}", j) }
+        return (digits, j)
+    }
+    // Exact decimal real: value = digits * 10^scale.
+    let digits = strip_leading_zeros("${int_part}${frac_part}")
+    if digits.is_empty() { return ("0.0", j) }
+    let scale = exponent - frac_part.len().to_i64()
+    let trimmed = strip_trailing_zeros(digits)
+    let scale = scale + (digits.len() - trimmed.len()).to_i64()
+    // Point position: digits before the decimal point.
+    let point = trimmed.len().to_i64() + scale
+    let body = if point > 21 || point < -5 {
+        let mantissa = if trimmed.len() > 1 {
+            "${trimmed[0..1]}.${trimmed[1..trimmed.len()]}"
+        } else {
+            "${trimmed}.0"
+        }
+        "${mantissa}e${point - 1}"
+    } else if point <= 0 {
+        "0.${zeros((0 - point).to_u64())}${trimmed}"
+    } else if point >= trimmed.len().to_i64() {
+        "${trimmed}${zeros((point - trimmed.len().to_i64()).to_u64())}.0"
+    } else {
+        "${trimmed[0..point.to_u64()]}.${trimmed[point.to_u64()..trimmed.len()]}"
+    }
+    if neg { return ("-${body}", j) }
+    (body, j)
+}
+
+priv fn apply_sign(token: str, neg: bool) -> str {
+    if !neg || token == "0" { return token.clone() }
+    if token.starts_with("-") { return token[1..token.len()].clone() }
+    "-${token}"
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn hex_value(b: u8) -> u64 {
+    if is_digit(b) { return (b - 48).to_u64() }
+    if b >= 97 { return (b - 87).to_u64() }
+    (b - 55).to_u64()
+}
+
+priv fn strip_leading_zeros(s: str) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() || s.byte(i) != 48 { break }
+        i = i + 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn strip_trailing_zeros(s: str) -> str {
+    let end = s.len()
+    loop {
+        if end == 0 || s.byte(end - 1) != 48 { break }
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+priv fn zeros(n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        out.push("0")
+        i = i + 1
+    }
+    out
+}
+
+// Index just past a quoted segment starting at `i` (doubled quote is
+// an escaped quote, not the end).
+priv fn quoted_end(s: str, i: u64, quote: u8) -> u64 {
+    let j = i + 1
+    loop {
+        if j >= s.len() { return s.len() }
+        if s.byte(j) == quote {
+            if j + 1 < s.len() && s.byte(j + 1) == quote {
+                j = j + 2
+                continue
+            }
+            return j + 1
+        }
+        j = j + 1
+    }
+}
+
+priv fn bracket_end(s: str, i: u64) -> u64 {
+    let j = i + 1
+    loop {
+        if j >= s.len() { return s.len() }
+        if s.byte(j) == 93 { return j + 1 }
+        j = j + 1
+    }
+}
+
+// Canonical token for a quoted identifier: case-folded. A plain
+// word folds to the bare word (`"users"` == users), but anything
+// else stays quoted: unquoting `"a b"` (one column) would collide
+// with `a b` (column a of type b) once tokens are space-joined.
+priv fn quoted_ident_token(token: str) -> str {
+    let folded = upper(clean_name_part(token))
+    let plain = !folded.is_empty() && is_word_start(folded.byte(0))
+    let i: u64 = 0
+    loop {
+        if i >= folded.len() { break }
+        if !is_word_byte(folded.byte(i)) { plain = false }
+        i = i + 1
+    }
+    if plain { return folded }
+    "\"${folded.replace("\"", "\"\"")}\""
+}
+
+// One identifier part with quoting removed and doubled-quote escapes
+// folded: "my ""table""" -> my "table"; [my table] -> my table.
+priv fn clean_name_part(token: str) -> str {
+    let name = token.trim()
     if name.len() >= 2 {
         let first = name.byte(0)
         let last = name.byte(name.len() - 1)
-        if (first == 34 && last == 34) || (first == 96 && last == 96)
-            || (first == 91 && last == 93) {
-            name = "${name[1..name.len() - 1]}"
+        if (first == 34 && last == 34) || (first == 96 && last == 96) {
+            let inner = name[1..name.len() - 1].clone()
+            let doubled = if first == 34 { "\"\"" } else { "``" }
+            let single = if first == 34 { "\"" } else { "`" }
+            return inner.replace(doubled, single)
+        }
+        if first == 91 && last == 93 {
+            return name[1..name.len() - 1].clone()
         }
     }
     name.clone()
 }
 
+// Split a possibly schema-qualified name token into (schema, name);
+// schema is "" when unqualified. Dots inside quotes do not split.
+priv fn split_qualified(token: str) -> (str, str) {
+    let dot: i64 = -1
+    let i: u64 = 0
+    let quote: u8 = 0
+    let bracket = false
+    loop {
+        if i >= token.len() { break }
+        let b = token.byte(i)
+        if quote != 0 {
+            if b == quote {
+                if i + 1 < token.len() && token.byte(i + 1) == quote {
+                    i = i + 1
+                } else {
+                    quote = 0
+                }
+            }
+        } else if bracket {
+            if b == 93 { bracket = false }
+        } else if b == 34 || b == 96 {
+            quote = b
+        } else if b == 91 {
+            bracket = true
+        } else if b == 46 {
+            dot = i.to_i64()
+        }
+        i = i + 1
+    }
+    if dot < 0 { return ("", clean_name_part(token)) }
+    let at = dot.to_u64()
+    (clean_name_part(token[0..at]), clean_name_part(token[at + 1..token.len()]))
+}
+
+// Whitespace/paren-delimited tokens with quoted segments kept whole,
+// so `"my table"(id` tokenizes as `"my table"`, `id`. Dots stay inside
+// the token (schema.name, main."my table").
+priv fn sql_tokens(sql: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= sql.len() { break }
+        let b = sql.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 40 || b == 41
+            || b == 44 || b == 59 {
+            i = i + 1
+            continue
+        }
+        let start = i
+        let quote: u8 = 0
+        let bracket = false
+        loop {
+            if i >= sql.len() { break }
+            let c = sql.byte(i)
+            if quote != 0 {
+                if c == quote {
+                    if i + 1 < sql.len() && sql.byte(i + 1) == quote {
+                        i = i + 2
+                        continue
+                    }
+                    quote = 0
+                }
+                i = i + 1
+                continue
+            }
+            if bracket {
+                if c == 93 { bracket = false }
+                i = i + 1
+                continue
+            }
+            if c == 34 || c == 96 || c == 39 {
+                quote = c
+                i = i + 1
+                continue
+            }
+            if c == 91 {
+                bracket = true
+                i = i + 1
+                continue
+            }
+            if c == 32 || c == 9 || c == 10 || c == 13 || c == 40 || c == 41
+                || c == 44 || c == 59 {
+                break
+            }
+            i = i + 1
+        }
+        if i > start { out.push(sql[start..i].clone()) }
+    }
+    out
+}
+
 // Column names of a CREATE TABLE body: first token of each top-level
-// comma-separated definition, skipping table constraints.
+// comma-separated definition, skipping table constraints. Quoted
+// column names keep their spaces; a quoted "check" is a column, the
+// bare CHECK keyword is a constraint.
 priv fn table_columns(sql: str) -> Vec<str> {
     let out = Vec.new<str>()
-    let open: u64 = try { sql.find("(")? } catch { _ => return out }
+    let open: i64 = -1
+    let i: u64 = 0
+    let quote: u8 = 0
+    let bracket = false
+    loop {
+        if i >= sql.len() { break }
+        let b = sql.byte(i)
+        if quote != 0 {
+            if b == quote {
+                if i + 1 < sql.len() && sql.byte(i + 1) == quote { i = i + 1 }
+                else { quote = 0 }
+            }
+        } else if bracket {
+            if b == 93 { bracket = false }
+        } else if b == 39 || b == 34 || b == 96 {
+            quote = b
+        } else if b == 91 {
+            bracket = true
+        } else if is_word_start(b) {
+            // CREATE TABLE t AS SELECT ...: the first paren belongs
+            // to the query, not a column list. Columns are unknown
+            // from the dump text; report none rather than inventing
+            // them from count(*) and friends.
+            let j = i
+            loop {
+                if j >= sql.len() || !is_word_byte(sql.byte(j)) { break }
+                j = j + 1
+            }
+            if upper(sql[i..j].clone()) == "AS" { return out }
+            i = j
+            continue
+        } else if b == 40 {
+            open = i.to_i64()
+            break
+        }
+        i = i + 1
+    }
+    if open < 0 { return out }
     let close = sql.len()
     loop {
         if close == 0 { break }
         if sql.byte(close - 1) == 41 { break }
         close = close - 1
     }
-    if close <= open + 1 { return out }
-    let body = sql[open + 1..close - 1]
+    if close <= open.to_u64() + 1 { return out }
+    let body = sql[open.to_u64() + 1..close - 1]
     let parts = Vec.new<str>()
     let start: u64 = 0
     let i: u64 = 0
     let depth: u64 = 0
     let quote: u8 = 0
+    let bracket = false
     loop {
         if i >= body.len() { break }
         let b = body.byte(i)
         if quote != 0 {
-            if b == quote { quote = 0 }
+            if b == quote {
+                if i + 1 < body.len() && body.byte(i + 1) == quote { i = i + 1 }
+                else { quote = 0 }
+            }
+        } else if bracket {
+            if b == 93 { bracket = false }
         } else if b == 39 || b == 34 || b == 96 {
             quote = b
+        } else if b == 91 {
+            bracket = true
         } else if b == 40 {
             depth = depth + 1
         } else if b == 41 {
@@ -180,31 +1111,47 @@ priv fn table_columns(sql: str) -> Vec<str> {
     if !tail.is_empty() { parts.push(tail) }
     for part in parts {
         if part.is_empty() { continue }
-        let tokens = part.split(" ")
-        let first = clean_name(tokens[0])
-        let kw = upper(first)
-        if kw == "PRIMARY" || kw == "FOREIGN" || kw == "UNIQUE"
-            || kw == "CHECK" || kw == "CONSTRAINT" || kw == "KEY" {
-            continue
+        let tokens = sql_tokens(part)
+        if tokens.is_empty() { continue }
+        let first = tokens[0]
+        let quoted = first.starts_with("\"") || first.starts_with("`")
+            || first.starts_with("[")
+        if !quoted {
+            let kw = upper(first)
+            // SQLite table constraints only. KEY is not one of them
+            // (that is MySQL spelling) and is a legal bare column
+            // name, so a `key` column must be reported.
+            if kw == "PRIMARY" || kw == "FOREIGN" || kw == "UNIQUE"
+                || kw == "CHECK" || kw == "CONSTRAINT" {
+                continue
+            }
         }
-        // "name(" with no space before a type/constraint parenthesis.
-        let paren: u64 = try { first.find("(")? } catch { _ => first.len() }
-        out.push(first[0..paren].clone())
+        out.push(clean_name_part(first))
     }
     out
 }
 
 priv fn parse_object(stmt: str) -> Option<SchemaObject> {
     let sql = normalize_sql(stmt)
-    let tokens = sql.split(" ")
+    let tokens = sql_tokens(sql)
     if tokens.len() < 3 { return .None }
     if upper(tokens[0]) != "CREATE" { return .None }
     let i: u64 = 1
+    let temp = false
     loop {
         if i >= tokens.len() { return .None }
         let kw = upper(tokens[i])
-        if kw == "TEMP" || kw == "TEMPORARY" || kw == "UNIQUE" || kw == "VIRTUAL" {
+        if kw == "TEMP" || kw == "TEMPORARY" {
+            temp = true
             i = i + 1
+            continue
+        }
+        if kw == "UNIQUE" || kw == "VIRTUAL" {
+            i = i + 1
+            continue
+        }
+        if kw == "OR" && i + 1 < tokens.len() && upper(tokens[i + 1]) == "REPLACE" {
+            i = i + 2
             continue
         }
         break
@@ -221,31 +1168,82 @@ priv fn parse_object(stmt: str) -> Option<SchemaObject> {
         i = i + 3
     }
     if i >= tokens.len() { return .None }
-    // The name token may carry the opening paren: users(id ...
-    let raw = tokens[i]
-    let paren: u64 = try { raw.find("(")? } catch { _ => raw.len() }
-    let name = clean_name(raw[0..paren])
+    // SQLite allows spaces around the qualifier dot: main . t,
+    // main. t and main .t are one qualified name, not a table
+    // literally named "main".
+    let name_token = tokens[i].clone()
+    if name_token.ends_with(".") && i + 1 < tokens.len() {
+        name_token = "${name_token}${tokens[i + 1]}"
+    } else if i + 1 < tokens.len() && tokens[i + 1].starts_with(".") {
+        name_token = "${name_token}${tokens[i + 1]}"
+        if name_token.ends_with(".") && i + 2 < tokens.len() {
+            name_token = "${name_token}${tokens[i + 2]}"
+        }
+    }
+    let qualified = split_qualified(name_token)
+    let name = qualified.1
     if name.is_empty() { return .None }
     // sqlite_sequence and friends are internal bookkeeping.
-    if name.starts_with("sqlite_") { return .None }
+    if upper(name).starts_with("SQLITE_") { return .None }
+    let schema = if !qualified.0.is_empty() {
+        qualified.0
+    } else if temp {
+        "temp"
+    } else {
+        "main"
+    }
     let columns = if kind == "TABLE" { table_columns(sql) } else { Vec.new<str>() }
-    .Some(SchemaObject { kind: kind, name: name, sql: sql, columns: columns })
+    .Some(SchemaObject {
+        kind: kind, schema: schema, name: name, sql: sql, columns: columns,
+    })
 }
 
-pub fn parse_schema(dump: str) -> Vec<SchemaObject> {
+// Parse a schema dump into its objects. Err when the dump does not
+// lex to the end (unterminated quote/comment/bracket/trigger body):
+// a truncated dump must never masquerade as a smaller schema.
+pub fn parse_schema(dump: str) -> Result<Vec<SchemaObject>, str> {
+    let statements = match split_statements(dump) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
     let out = Vec.new<SchemaObject>()
-    for stmt in split_statements(dump) {
+    for stmt in statements {
         match parse_object(stmt) {
-            .Some(obj) => out.push(obj),
+            .Some(obj) => {
+                // A repeated object (CREATE OR REPLACE in a dump)
+                // replaces the earlier definition.
+                let replaced = false
+                let i: u64 = 0
+                loop {
+                    if i >= out.len() { break }
+                    if same_object(out[i], obj) {
+                        out[i] = obj.clone()
+                        replaced = true
+                        break
+                    }
+                    i = i + 1
+                }
+                if !replaced { out.push(obj) }
+            }
             .None => {},
         }
     }
-    out
+    .Ok(out)
 }
 
-priv fn find_object(objects: Vec<SchemaObject>, kind: str, name: str) -> Option<SchemaObject> {
+priv fn same_object(a: SchemaObject, b: SchemaObject) -> bool {
+    a.kind == b.kind && upper(a.schema) == upper(b.schema)
+        && upper(a.name) == upper(b.name)
+}
+
+priv fn find_object(
+    objects: Vec<SchemaObject>, kind: str, schema: str, name: str,
+) -> Option<SchemaObject> {
     for obj in objects {
-        if obj.kind == kind && obj.name == name { return .Some(obj.clone()) }
+        if obj.kind == kind && upper(obj.schema) == upper(schema)
+            && upper(obj.name) == upper(name) {
+            return .Some(obj.clone())
+        }
     }
     .None
 }
@@ -254,28 +1252,48 @@ priv fn column_diff(before: Vec<str>, after: Vec<str>) -> (Vec<str>, Vec<str>) {
     let added = Vec.new<str>()
     let removed = Vec.new<str>()
     for col in after {
-        if !before.contains(col) { added.push(col.clone()) }
+        let found = false
+        for old in before {
+            if upper(old) == upper(col) { found = true }
+        }
+        if !found { added.push(col.clone()) }
     }
     for col in before {
-        if !after.contains(col) { removed.push(col.clone()) }
+        let found = false
+        for new in after {
+            if upper(new) == upper(col) { found = true }
+        }
+        if !found { removed.push(col.clone()) }
     }
     (added, removed)
 }
 
-pub fn diff_schema(before_dump: str, after_dump: str) -> SchemaDiff {
-    let before = parse_schema(before_dump)
-    let after = parse_schema(after_dump)
+// Diff two dumps; Err (naming the side) when either dump is
+// lexically unterminated, instead of a diff against a truncated
+// schema.
+pub fn diff_schema(
+    before_dump: str, after_dump: str,
+) -> Result<SchemaDiff, str> {
+    let before = match parse_schema(before_dump) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("before dump: ${e}"),
+    }
+    let after = match parse_schema(after_dump) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("after dump: ${e}"),
+    }
     let added = Vec.new<SchemaObject>()
     let removed = Vec.new<SchemaObject>()
     let changed = Vec.new<SchemaChange>()
     for obj in after {
-        match find_object(before, obj.kind, obj.name) {
+        match find_object(before, obj.kind, obj.schema, obj.name) {
             .None => added.push(obj.clone()),
             .Some(old) => {
-                if normalize_sql(old.sql) != normalize_sql(obj.sql) {
+                if canonical_sql(old.sql) != canonical_sql(obj.sql) {
                     let cols = column_diff(old.columns, obj.columns)
                     changed.push(SchemaChange {
-                        kind: obj.kind.clone(), name: obj.name.clone(),
+                        kind: obj.kind.clone(), schema: obj.schema.clone(),
+                        name: obj.name.clone(),
                         before: old.sql.clone(), after: obj.sql.clone(),
                         added_columns: cols.0, removed_columns: cols.1,
                     })
@@ -284,12 +1302,17 @@ pub fn diff_schema(before_dump: str, after_dump: str) -> SchemaDiff {
         }
     }
     for obj in before {
-        match find_object(after, obj.kind, obj.name) {
+        match find_object(after, obj.kind, obj.schema, obj.name) {
             .None => removed.push(obj.clone()),
             .Some(_) => {},
         }
     }
-    SchemaDiff { added: added, removed: removed, changed: changed }
+    .Ok(SchemaDiff { added: added, removed: removed, changed: changed })
+}
+
+priv fn display_name(schema: str, name: str) -> str {
+    if upper(schema) == "MAIN" { return name.clone() }
+    "${schema}.${name}"
 }
 
 // Human-readable rendering: + added, - removed, ~ changed (with
@@ -298,13 +1321,13 @@ pub fn render_diff(diff: SchemaDiff) -> str {
     if diff.is_empty() { return "(no schema changes)\n" }
     let out = ""
     for obj in diff.added {
-        out.push("+ ${obj.kind} ${obj.name}\n")
+        out.push("+ ${obj.kind} ${display_name(obj.schema, obj.name)}\n")
     }
     for obj in diff.removed {
-        out.push("- ${obj.kind} ${obj.name}\n")
+        out.push("- ${obj.kind} ${display_name(obj.schema, obj.name)}\n")
     }
     for change in diff.changed {
-        out.push("~ ${change.kind} ${change.name}\n")
+        out.push("~ ${change.kind} ${display_name(change.schema, change.name)}\n")
         for col in change.added_columns {
             out.push("  + column ${col}\n")
         }
