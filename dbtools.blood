@@ -21,15 +21,22 @@ namespace bloodstack_dbtools
 //   * Restore verifies the snapshot, rejects a target that resolves
 //     inside the snapshot root (including through symlinks) or onto
 //     the snapshot file itself, stages verified copies beside the
-//     target, moves the old target and its -wal/-shm/-journal
-//     sidecars aside as rollback backups, installs the staged WAL
-//     (when the backup has one) and finally renames the staged
-//     database over the target as the commit point. Any in-process
-//     failure rolls the old files back; the old target is never
-//     overwritten in place. A process crash mid-swap can leave the
-//     target absent with the old files preserved under
-//     `.dbtools-old-*` names beside it and the new WAL possibly
-//     installed -- never a new database mixed with stale sidecars.
+//     target, writes a durable restore journal
+//     (`.<target>.restore-journal`) naming the staged files, the
+//     rollback names and the new checksums, moves the old target and
+//     its -wal/-shm/-journal sidecars aside as rollback backups,
+//     installs the staged WAL (when the backup has one) and finally
+//     renames the staged database over the target as the commit
+//     point. Any in-process failure rolls the old files back; the
+//     old target is never overwritten in place. A process crash
+//     mid-swap leaves the journal behind: `restore_recover` (also run
+//     automatically by the next restore under the target lock) either
+//     rolls the old set back when the commit point was not reached
+//     or cleans the rollback files up when it was, instead of
+//     leaving an absent target beside a new WAL for SQLite to open
+//     as an empty database, and anonymous `.dbtools-old-*` files
+//     nobody can attribute. Run recovery before opening a database
+//     whose restore may have crashed.
 //   * -shm is never restored as authoritative data: the target's
 //     -shm is removed and SQLite rebuilds it from the WAL. A stale
 //     -journal/-wal at the target is likewise moved aside and
@@ -71,6 +78,13 @@ pub struct Manifest {
     pub journal_present: bool
     pub journal_size: u64
     pub journal_sha256: str
+    // True when the manifest carried a valid `manifest_sha256`
+    // self-checksum over every other field. Manifests written before
+    // that field existed decode with this false (legacy): their data
+    // checksums still protect restore/verify, but their retention
+    // metadata (kind/parent/created_ms) is untrusted, so prune and
+    // delete refuse roots containing them until `manifest_resign`.
+    pub manifest_checksum_present: bool
 }
 
 pub struct VerifyReport {
@@ -106,42 +120,44 @@ priv fn join2(a: str, b: str) -> str {
     "${a}/${b}"
 }
 
+// Byte loops over user text accumulate in Bytes: slicing
+// s[i..i+1] splits a multi-byte UTF-8 scalar and panics.
 priv fn escape(s: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
-        if b == 92 { out.push("\\\\") }
-        else if b == 9 { out.push("\\t") }
-        else if b == 10 { out.push("\\n") }
-        else if b == 13 { out.push("\\r") }
-        else { out.push(s[i..i + 1]) }
+        if b == 92 { out.push_byte(92); out.push_byte(92) }
+        else if b == 9 { out.push_byte(92); out.push_byte(116) }
+        else if b == 10 { out.push_byte(92); out.push_byte(110) }
+        else if b == 13 { out.push_byte(92); out.push_byte(114) }
+        else { out.push_byte(b) }
         i = i + 1
     }
-    out
+    out.to_str() ?? ""
 }
 
 priv fn unescape(s: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
         if b == 92 && i + 1 < s.len() {
             let n = s.byte(i + 1)
-            if n == 116 { out.push("\t") }
-            else if n == 110 { out.push("\n") }
-            else if n == 114 { out.push("\r") }
-            else if n == 92 { out.push("\\") }
-            else { out.push(s[i + 1..i + 2]) }
+            if n == 116 { out.push_byte(9) }
+            else if n == 110 { out.push_byte(10) }
+            else if n == 114 { out.push_byte(13) }
+            else if n == 92 { out.push_byte(92) }
+            else { out.push_byte(n) }
             i = i + 2
         } else {
-            out.push(s[i..i + 1])
+            out.push_byte(b)
             i = i + 1
         }
     }
-    out
+    out.to_str() ?? ""
 }
 
 // Strict form of the escape language above: only \\, \t, \n, \r are
@@ -393,6 +409,12 @@ priv fn acquire_root_lock(
 }
 
 // Ensure the root directory exists, then take its exclusive lock.
+// Holding the exclusive lock proves no cooperating capture is in
+// flight, so any `.tmp-*` staging directory still in the root is a
+// crashed capture's leftover and is removed here rather than leaking
+// (and being silently ignored by list/prune) forever. Dot entries in
+// the root are this tool's internal namespace; only staging
+// directories are touched, never files or symlinks.
 priv fn lock_root_exclusive(root: str) -> Result<std.sys.Fs.Lock, str> needs { std.sys.Fs } {
     if root.is_empty() { return .Err("root must not be empty") }
     let made: Result<bool, str> = try {
@@ -403,7 +425,19 @@ priv fn lock_root_exclusive(root: str) -> Result<std.sys.Fs.Lock, str> needs { s
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
-    acquire_root_lock(root, .Exclusive)
+    let lock = match acquire_root_lock(root, .Exclusive) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(root)?
+    } catch { _ => Vec.new<std.sys.DirEntry>() }
+    for entry in entries {
+        if entry.name.starts_with(".tmp-") && entry.kind == .Dir {
+            remove_quiet(join2(root, entry.name))
+        }
+    }
+    .Ok(lock)
 }
 
 // ---------- SHA-256 ----------
@@ -564,7 +598,20 @@ priv fn wal_structure_ok(path: str, page: u64) -> Result<bool, str> needs { std.
 
 // ---------- manifest encode / decode ----------
 
+// The encoded manifest ends with `manifest_sha256`, an unkeyed
+// SHA-256 over every preceding field. The data checksums alone left
+// kind/parent/created_ms/source tamperable: backdating a backup made
+// prune evict the newest, and rewriting a branch's parent let delete
+// orphan it. The self-checksum detects those hand edits and torn
+// writes; like the ledger checksum it stays unkeyed by owner
+// decision (2026-12-31), so a writer who recomputes it still wins --
+// authenticity against that writer is not claimed.
 pub fn Manifest.encode(m: Manifest) -> str {
+    let body = manifest_body(m)
+    "${body}manifest_sha256=${sha256_hex_str(body)}\n"
+}
+
+priv fn manifest_body(m: Manifest) -> str {
     let out = "format=1\n"
     out.push("kind=${escape(m.kind)}\n")
     out.push("name=${escape(m.name)}\n")
@@ -616,7 +663,9 @@ pub fn manifest_decode(text: str) -> Result<Manifest, str> {
         wal_present: false, wal_size: 0, wal_sha256: "",
         shm_present: false, shm_size: 0, shm_sha256: "",
         journal_present: false, journal_size: 0, journal_sha256: "",
+        manifest_checksum_present: false,
     }
+    let checksum = ""
     let seen = Vec.new<str>()
     for line in text.lines() {
         if line.is_empty() { continue }
@@ -638,6 +687,7 @@ pub fn manifest_decode(text: str) -> Result<Manifest, str> {
         else if key == "wal_sha256" { m.wal_sha256 = value }
         else if key == "shm_sha256" { m.shm_sha256 = value }
         else if key == "journal_sha256" { m.journal_sha256 = value }
+        else if key == "manifest_sha256" { checksum = value }
         else if key == "created_ms" || key == "db_size" || key == "wal_size"
             || key == "shm_size" || key == "journal_size" {
             let n: u64 = match parse_u64_strict(value) {
@@ -687,6 +737,19 @@ pub fn manifest_decode(text: str) -> Result<Manifest, str> {
     }
     if !sidecar_consistent(m.journal_present, m.journal_size, m.journal_sha256) {
         return .Err("manifest journal fields are inconsistent")
+    }
+    // Self-checksum over the canonical body, so field order and blank
+    // lines in the file cannot smuggle a second meaning. Absent means
+    // a legacy manifest: decoded, but flagged untrusted for the
+    // retention decisions that read kind/parent/created_ms.
+    if !checksum.is_empty() {
+        if !is_hex64(checksum) {
+            return .Err("manifest manifest_sha256 is not 64 hex chars")
+        }
+        if sha256_hex_str(manifest_body(m)) != checksum {
+            return .Err("manifest checksum mismatch (corrupt or edited manifest)")
+        }
+        m.manifest_checksum_present = true
     }
     .Ok(m)
 }
@@ -925,6 +988,7 @@ priv fn create_files(
         shm_present: before_shm.present, shm_size: before_shm.size,
         shm_sha256: before_shm.sha.clone(),
         journal_present: false, journal_size: 0, journal_sha256: "",
+        manifest_checksum_present: true,
     }
     // Manifest last, durably (write = sibling temp + fsync + rename +
     // parent sync), so a published snapshot always has a whole manifest.
@@ -1198,6 +1262,15 @@ priv fn delete_locked(root: str, name: str) -> Result<bool, str> needs { std.sys
     if !listing.problems.is_empty() {
         return .Err("refusing to delete ${name} with broken snapshot entries under ${root}: ${std.text.join(listing.problems, "; ")}")
     }
+    // The orphan check below trusts branch parent fields; a legacy
+    // manifest (no self-checksum) could have had its parent rewritten
+    // or its checksum stripped to hide that reference. Refuse until
+    // the operator explicitly re-signs it (manifest_resign).
+    for m in listing.manifests {
+        if !m.manifest_checksum_present {
+            return .Err("refusing to delete ${name}: ${m.name} has a legacy manifest without manifest_sha256, so branch parent metadata cannot be trusted; re-sign it with manifest_resign first")
+        }
+    }
     for m in listing.manifests {
         if m.kind == "branch" && m.parent == name && m.name != name {
             return .Err("refusing to delete ${name}: branch ${m.name} still references it as parent")
@@ -1207,6 +1280,53 @@ priv fn delete_locked(root: str, name: str) -> Result<bool, str> needs { std.sys
         std.sys.Fs.remove_tree(dir)?
         .Ok(true)
     } catch { _ => .Err("cannot delete ${dir}") }
+}
+
+// Explicitly upgrade a legacy manifest (written before the
+// self-checksum existed) to a signed one. The stored files must
+// verify against the manifest first; a manifest whose checksum is
+// present but wrong never reaches here (decode refuses it), so this
+// cannot launder a detected edit. Re-signing is the operator
+// accepting the legacy metadata (kind/parent/created_ms) as-is --
+// that acceptance is exactly what prune/delete wait for.
+pub fn manifest_resign(root: str, name: str) -> Result<Manifest, str> needs { std.sys.Fs } {
+    if !valid_name(name) { return .Err("invalid name: ${name}") }
+    if !exists(join2(root, name)) {
+        return .Err("no snapshot directory: ${join2(root, name)}")
+    }
+    let lock = match lock_root_exclusive(root) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = manifest_resign_locked(root, name)
+    std.sys.Fs.Lock.release(move lock)
+    result
+}
+
+priv fn manifest_resign_locked(root: str, name: str) -> Result<Manifest, str> needs { std.sys.Fs } {
+    let m = match read_manifest(root, name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let report = match verify_locked(root, name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if !report.ok {
+        return .Err("refusing to re-sign ${name}: stored files do not verify: ${std.text.join(report.problems, "; ")}")
+    }
+    let dir = join2(root, name)
+    let written: Result<bool, str> = try {
+        std.sys.Fs.write(join2(dir, "manifest.txt"), std.bytes.of_str(m.encode()))?
+        .Ok(true)
+    } catch { _ => .Err("cannot write manifest in ${dir}") }
+    match written {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    let _ = sync_dir(dir)
+    m.manifest_checksum_present = true
+    .Ok(m)
 }
 
 priv fn valid_prune_kind(kind: str) -> bool {
@@ -1252,7 +1372,11 @@ priv fn prune_inner(
     if !valid_prune_kind(kind) {
         return .Err("unknown prune kind: ${kind} (want snapshot, branch, backup or empty for all)")
     }
-    if !exists(root) { return .Ok(Vec.new<str>()) }
+    // A retention job pointed at a typo'd root must fail loudly, not
+    // report "pruned: (none)" while the real root grows unbounded.
+    if !exists(root) {
+        return .Err("snapshot root does not exist: ${root}")
+    }
     let lock = match lock_root_exclusive(root) {
         .Ok(v) => v,
         .Err(e) => return .Err(e.clone()),
@@ -1271,6 +1395,15 @@ priv fn prune_locked(
     }
     if !listing.problems.is_empty() {
         return .Err("refusing to prune with broken snapshot entries under ${root}: ${std.text.join(listing.problems, "; ")}")
+    }
+    // Retention reads kind/parent/created_ms: a legacy manifest
+    // without the self-checksum could have been backdated or
+    // re-kinded to evict the wrong backup. Refuse the whole prune
+    // until the operator re-signs it (manifest_resign).
+    for m in listing.manifests {
+        if !m.manifest_checksum_present {
+            return .Err("refusing to prune: ${m.name} has a legacy manifest without manifest_sha256, so retention metadata cannot be trusted; re-sign it with manifest_resign first")
+        }
     }
     let all = listing.manifests
     for m in all {
@@ -1395,11 +1528,10 @@ pub fn restore(
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
     }
-    let _r = check_target(target_db, overwrite)
-    match move _r {
-        .Err(e) => return .Err(e.clone()),
-        .Ok(_) => {},
-    }
+    // No check_target here: a crashed earlier restore can leave the
+    // target absent beside its journal and a new WAL, which the
+    // overwrite guard would refuse before recovery ever ran. The
+    // guard is enforced inside the locked swap, after recovery.
     let parent: str = try { std.path.parent(target_db)? } catch { _ => "" }
     if !parent.is_empty() && !exists(parent) {
         let made: Result<bool, str> = try {
@@ -1427,9 +1559,43 @@ pub fn restore(
             return .Err(e.clone())
         }
     }
-    let result = restore_locked(root, name, target_db, overwrite, parent)
+    // Recover a crashed earlier restore of this target first, while
+    // holding its lock: the old set goes back (or the committed set
+    // is cleaned up) before this restore stages anything.
+    let recovered = recover_locked(target_db)
+    let result = match recovered {
+        .Err(e) => .Err(e.clone()),
+        .Ok(_) => restore_locked(root, name, target_db, overwrite, parent),
+    }
     std.sys.Fs.Lock.release(move lock)
     std.sys.Fs.Lock.release(move root_lock)
+    result
+}
+
+// Recover a restore that crashed mid-swap, if one is journalled
+// beside `target_db`. Returns true when a journal was found and the
+// target set was rolled back to the old files (commit point not
+// reached) or cleaned up around the new files (commit reached);
+// false when no journal stands there. An inconsistent state (files
+// missing or replaced since the crash, a tampered journal) is an
+// error and the journal is kept for manual recovery. Call this
+// before opening a database whose restore may have crashed: without
+// it, an absent target beside a new -wal opens as an empty database.
+pub fn restore_recover(target_db: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if target_db.is_empty() { return .Err("target must not be empty") }
+    let journal = restore_journal_path(target_db)
+    let _r = regular_or_absent(journal, "restore journal")
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(false) => return .Ok(false),
+        .Ok(true) => {},
+    }
+    let lock = match acquire_file_lock(target_db, .Exclusive, "target") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let result = recover_locked(target_db)
+    std.sys.Fs.Lock.release(move lock)
     result
 }
 
@@ -1537,78 +1703,116 @@ priv fn restore_locked(
         }
         .Ok(_) => {},
     }
+    // Pre-generate the rollback names and journal the whole swap
+    // durably before moving anything: a crash from here on is
+    // recoverable by name (restore_recover), not by guessing which
+    // anonymous dotfile was the old database.
+    let old_db = fresh_sibling(parent, ".dbtools-old-")
+    let old_wal = fresh_sibling(parent, ".dbtools-old-")
+    let old_shm = fresh_sibling(parent, ".dbtools-old-")
+    let old_journal = fresh_sibling(parent, ".dbtools-old-")
+    let journal = RestoreJournal {
+        target_leaf: path_leaf(target_db),
+        db_sha256: m.db_sha256.clone(),
+        wal_present: m.wal_present, wal_sha256: m.wal_sha256.clone(),
+        stage_db: path_leaf(stage_db),
+        stage_wal: if m.wal_present { path_leaf(stage_wal) } else { "" },
+        old_db: path_leaf(old_db), old_wal: path_leaf(old_wal),
+        old_shm: path_leaf(old_shm), old_journal: path_leaf(old_journal),
+        old_db_present: exists(target_db),
+        old_wal_present: exists("${target_db}-wal"),
+        old_shm_present: exists("${target_db}-shm"),
+        old_journal_present: exists("${target_db}-journal"),
+    }
+    let journal_path = restore_journal_path(target_db)
+    let _r = write_restore_journal(journal_path, parent, journal)
+    match move _r {
+        .Err(e) => {
+            remove_quiet(stage_db)
+            remove_quiet(stage_wal)
+            return .Err(e.clone())
+        }
+        .Ok(_) => {},
+    }
     // Move the old set aside as rollback backups, database first so a
     // crash never leaves an old database beside missing/moved sidecars
     // for SQLite to open. -shm and -journal are moved aside too and
     // never reinstalled: SQLite rebuilds -shm from the WAL, and a stale
-    // journal must not replay over the restore.
-    let old_db = match move_aside(target_db, parent) {
-        .Ok(v) => v,
-        .Err(e) => {
-            remove_quiet(stage_db)
-            remove_quiet(stage_wal)
-            return .Err(e)
-        }
+    // journal must not replay over the restore. Any failure rolls the
+    // old set back and drops the journal; if the rollback itself
+    // fails the journal stays for restore_recover.
+    let swap_error = ""
+    let _r = move_aside_to(target_db, old_db)
+    match move _r {
+        .Err(e) => { swap_error = e.clone() },
+        .Ok(_) => {},
     }
-    let old_wal = match move_aside("${target_db}-wal", parent) {
-        .Ok(v) => v,
-        .Err(e) => {
-            rollback(target_db, old_db, "", "", "")
-            remove_quiet(stage_db)
-            remove_quiet(stage_wal)
-            return .Err(e)
-        }
-    }
-    let old_shm = match move_aside("${target_db}-shm", parent) {
-        .Ok(v) => v,
-        .Err(e) => {
-            rollback(target_db, old_db, old_wal, "", "")
-            remove_quiet(stage_db)
-            remove_quiet(stage_wal)
-            return .Err(e)
-        }
-    }
-    let old_journal = match move_aside("${target_db}-journal", parent) {
-        .Ok(v) => v,
-        .Err(e) => {
-            rollback(target_db, old_db, old_wal, old_shm, "")
-            remove_quiet(stage_db)
-            remove_quiet(stage_wal)
-            return .Err(e)
-        }
-    }
-    // Install: WAL first, database last as the commit point.
-    if m.wal_present {
-        let _r = rename_r(stage_wal, "${target_db}-wal")
+    if swap_error.is_empty() {
+        let _r = move_aside_to("${target_db}-wal", old_wal)
         match move _r {
-            .Err(e) => {
-                rollback(target_db, old_db, old_wal, old_shm, old_journal)
-                remove_quiet(stage_db)
-                remove_quiet(stage_wal)
-                return .Err(e)
-            }
+            .Err(e) => { swap_error = e.clone() },
             .Ok(_) => {},
         }
     }
-    let _r = rename_r(stage_db, target_db)
-    match move _r {
-        .Err(e) => {
-            if m.wal_present { remove_quiet("${target_db}-wal") }
-            rollback(target_db, old_db, old_wal, old_shm, old_journal)
-            remove_quiet(stage_db)
-            remove_quiet(stage_wal)
-            return .Err(e)
+    if swap_error.is_empty() {
+        let _r = move_aside_to("${target_db}-shm", old_shm)
+        match move _r {
+            .Err(e) => { swap_error = e.clone() },
+            .Ok(_) => {},
         }
-        .Ok(_) => {},
+    }
+    if swap_error.is_empty() {
+        let _r = move_aside_to("${target_db}-journal", old_journal)
+        match move _r {
+            .Err(e) => { swap_error = e.clone() },
+            .Ok(_) => {},
+        }
     }
     let _ = sync_dir(parent)
-    // Success: drop the rollback backups and any staging leftovers.
+    // Install: WAL first, database last as the commit point.
+    if swap_error.is_empty() && m.wal_present {
+        let _r = rename_r(stage_wal, "${target_db}-wal")
+        match move _r {
+            .Err(e) => { swap_error = e.clone() },
+            .Ok(_) => {},
+        }
+        let _ = sync_dir(parent)
+    }
+    if swap_error.is_empty() {
+        let _r = rename_r(stage_db, target_db)
+        match move _r {
+            .Err(e) => { swap_error = e.clone() },
+            .Ok(_) => {},
+        }
+    }
+    if !swap_error.is_empty() {
+        if m.wal_present && exists("${target_db}-wal")
+            && !exists(stage_wal) {
+            // The staged WAL was installed; it must not stay beside
+            // the rolled-back old database.
+            remove_quiet("${target_db}-wal")
+        }
+        let rolled = rollback(target_db, old_db, old_wal, old_shm, old_journal)
+        remove_quiet(stage_db)
+        remove_quiet(stage_wal)
+        if rolled {
+            remove_quiet(journal_path)
+            let _ = sync_dir(parent)
+            return .Err(swap_error)
+        }
+        return .Err("${swap_error}; rollback incomplete, restore journal kept at ${journal_path} -- run restore_recover")
+    }
+    let _ = sync_dir(parent)
+    // Success: drop the rollback backups, staging leftovers and the
+    // journal, in that order, so a crash here still recovers as
+    // "committed" and cleans up.
     remove_quiet(old_db)
     remove_quiet(old_wal)
     remove_quiet(old_shm)
     remove_quiet(old_journal)
     remove_quiet(stage_db)
     remove_quiet(stage_wal)
+    remove_quiet(journal_path)
     let _ = sync_dir(parent)
     .Ok(m)
 }
@@ -1655,25 +1859,362 @@ priv fn stage_files(
     .Ok(true)
 }
 
-// Rename `path` to a fresh rollback name beside the target; "" when
+// Rename `path` to its pre-journalled rollback name; a no-op when
 // nothing stands at `path`.
-priv fn move_aside(path: str, parent: str) -> Result<str, str> needs { std.sys.Fs } {
-    if !exists(path) { return .Ok("") }
-    let backup = fresh_sibling(parent, ".dbtools-old-")
-    let _r = rename_r(path, backup)
-    match move _r {
-        .Err(e) => .Err(e.clone()),
-        .Ok(_) => .Ok(backup),
-    }
+priv fn move_aside_to(path: str, backup: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !exists(path) { return .Ok(false) }
+    rename_r(path, backup)
 }
 
 // Put moved-aside files back, sidecars first and the database last.
-// Best effort per file: every rename is same-directory.
+// Only files that actually stand at the rollback names move, so a
+// partially-completed swap rolls back exactly what it moved.
+// Returns false when any rename failed (the caller keeps the
+// restore journal for restore_recover then).
 priv fn rollback(
     target_db: str, old_db: str, old_wal: str, old_shm: str, old_journal: str,
-) needs { std.sys.Fs } {
-    if !old_journal.is_empty() { let _ = rename_r(old_journal, "${target_db}-journal") }
-    if !old_shm.is_empty() { let _ = rename_r(old_shm, "${target_db}-shm") }
-    if !old_wal.is_empty() { let _ = rename_r(old_wal, "${target_db}-wal") }
-    if !old_db.is_empty() { let _ = rename_r(old_db, target_db) }
+) -> bool needs { std.sys.Fs } {
+    let ok = true
+    if exists(old_journal) {
+        let _r = rename_r(old_journal, "${target_db}-journal")
+        match move _r { .Err(_) => { ok = false }, .Ok(_) => {} }
+    }
+    if exists(old_shm) {
+        let _r = rename_r(old_shm, "${target_db}-shm")
+        match move _r { .Err(_) => { ok = false }, .Ok(_) => {} }
+    }
+    if exists(old_wal) {
+        let _r = rename_r(old_wal, "${target_db}-wal")
+        match move _r { .Err(_) => { ok = false }, .Ok(_) => {} }
+    }
+    if exists(old_db) {
+        let _r = rename_r(old_db, target_db)
+        match move _r { .Err(_) => { ok = false }, .Ok(_) => {} }
+    }
+    ok
+}
+
+// ---------- restore crash journal ----------
+//
+// Written durably beside the target before the swap moves anything,
+// removed after the commit point and cleanup. It names every file
+// the swap touches (basenames only, validated on read, so a tampered
+// journal cannot point recovery at arbitrary paths) and the new
+// checksums, which is how recovery tells "commit reached" (target
+// already holds the new set: clean up) from "commit not reached"
+// (old set goes back).
+
+priv struct RestoreJournal {
+    target_leaf: str
+    db_sha256: str
+    wal_present: bool
+    wal_sha256: str
+    stage_db: str
+    stage_wal: str
+    old_db: str
+    old_wal: str
+    old_shm: str
+    old_journal: str
+    old_db_present: bool
+    old_wal_present: bool
+    old_shm_present: bool
+    old_journal_present: bool
+}
+
+priv fn restore_journal_path(target_db: str) -> str {
+    // Same hashed stand-in as the lock sentinel for over-long leaves.
+    let lockable = lockable_path(target_db)
+    join2(path_parent(lockable), ".${path_leaf(lockable)}.restore-journal")
+}
+
+priv fn journal_bool(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+priv fn restore_journal_encode(j: RestoreJournal) -> str {
+    let out = "format=1\n"
+    out.push("target=${escape(j.target_leaf)}\n")
+    out.push("db_sha256=${j.db_sha256}\n")
+    out.push("wal_present=${journal_bool(j.wal_present)}\n")
+    out.push("wal_sha256=${j.wal_sha256}\n")
+    out.push("stage_db=${escape(j.stage_db)}\n")
+    out.push("stage_wal=${escape(j.stage_wal)}\n")
+    out.push("old_db=${escape(j.old_db)}\n")
+    out.push("old_wal=${escape(j.old_wal)}\n")
+    out.push("old_shm=${escape(j.old_shm)}\n")
+    out.push("old_journal=${escape(j.old_journal)}\n")
+    out.push("old_db_present=${journal_bool(j.old_db_present)}\n")
+    out.push("old_wal_present=${journal_bool(j.old_wal_present)}\n")
+    out.push("old_shm_present=${journal_bool(j.old_shm_present)}\n")
+    out.push("old_journal_present=${journal_bool(j.old_journal_present)}\n")
+    out
+}
+
+// A journal basename recovery may rename/remove: this tool's own
+// staging/rollback prefix and nothing that could escape the target
+// directory (no separators, no dot segments).
+priv fn valid_journal_name(name: str, prefix: str) -> bool {
+    if !name.starts_with(prefix) || name.len() <= prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 46 || b == 45 || b == 95
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn restore_journal_decode(text: str) -> Result<RestoreJournal, str> {
+    let j = RestoreJournal {
+        target_leaf: "", db_sha256: "", wal_present: false,
+        wal_sha256: "", stage_db: "", stage_wal: "",
+        old_db: "", old_wal: "", old_shm: "", old_journal: "",
+        old_db_present: false, old_wal_present: false,
+        old_shm_present: false, old_journal_present: false,
+    }
+    let seen = Vec.new<str>()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let eq: u64 = try { line.find("=")? } catch { _ => return .Err("bad restore journal line: ${line}") }
+        let key = line[0..eq]
+        if !valid_escaped(line[eq + 1..line.len()]) {
+            return .Err("bad restore journal escaping for ${key}")
+        }
+        let value = unescape(line[eq + 1..line.len()])
+        if seen.contains(key) {
+            return .Err("duplicate restore journal field: ${key}")
+        }
+        seen.push(key.clone())
+        if key == "format" {
+            if value != "1" { return .Err("unsupported restore journal format") }
+        } else if key == "target" { j.target_leaf = value }
+        else if key == "db_sha256" { j.db_sha256 = value }
+        else if key == "wal_sha256" { j.wal_sha256 = value }
+        else if key == "stage_db" { j.stage_db = value }
+        else if key == "stage_wal" { j.stage_wal = value }
+        else if key == "old_db" { j.old_db = value }
+        else if key == "old_wal" { j.old_wal = value }
+        else if key == "old_shm" { j.old_shm = value }
+        else if key == "old_journal" { j.old_journal = value }
+        else if key == "wal_present" || key == "old_db_present"
+            || key == "old_wal_present" || key == "old_shm_present"
+            || key == "old_journal_present" {
+            if value != "0" && value != "1" {
+                return .Err("bad restore journal boolean for ${key}: ${value}")
+            }
+            if key == "wal_present" { j.wal_present = value == "1" }
+            else if key == "old_db_present" { j.old_db_present = value == "1" }
+            else if key == "old_wal_present" { j.old_wal_present = value == "1" }
+            else if key == "old_shm_present" { j.old_shm_present = value == "1" }
+            else { j.old_journal_present = value == "1" }
+        } else {
+            return .Err("unknown restore journal field: ${key}")
+        }
+    }
+    let required = Vec.new<str>()
+    for k in ["format", "target", "db_sha256", "wal_present",
+        "wal_sha256", "stage_db", "stage_wal", "old_db", "old_wal",
+        "old_shm", "old_journal", "old_db_present", "old_wal_present",
+        "old_shm_present", "old_journal_present"] {
+        required.push(k.clone())
+    }
+    for k in required {
+        if !seen.contains(k) {
+            return .Err("restore journal is missing field: ${k}")
+        }
+    }
+    if j.target_leaf.is_empty() || !is_hex64(j.db_sha256) {
+        return .Err("restore journal has bad target or checksum fields")
+    }
+    if j.wal_present && !is_hex64(j.wal_sha256) {
+        return .Err("restore journal wal_sha256 is not 64 hex chars")
+    }
+    if !j.wal_present && !j.wal_sha256.is_empty() {
+        return .Err("restore journal wal fields are inconsistent")
+    }
+    if !valid_journal_name(j.stage_db, ".dbtools-stage-db-") {
+        return .Err("restore journal stage_db is not a staging name: ${j.stage_db}")
+    }
+    if j.wal_present && !valid_journal_name(j.stage_wal, ".dbtools-stage-wal-") {
+        return .Err("restore journal stage_wal is not a staging name: ${j.stage_wal}")
+    }
+    if !j.wal_present && !j.stage_wal.is_empty() {
+        return .Err("restore journal stage_wal set without a WAL")
+    }
+    let names = Vec.new<str>()
+    for name in [j.old_db.clone(), j.old_wal.clone(), j.old_shm.clone(), j.old_journal.clone()] {
+        if !valid_journal_name(name, ".dbtools-old-") {
+            return .Err("restore journal rollback name is invalid: ${name}")
+        }
+        if names.contains(name) {
+            return .Err("restore journal rollback names are not distinct: ${name}")
+        }
+        names.push(name.clone())
+    }
+    .Ok(j)
+}
+
+priv fn write_restore_journal(
+    journal_path: str, parent: str, j: RestoreJournal,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let _r = regular_or_absent(journal_path, "restore journal")
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(true) => return .Err("restore journal already exists (interrupted restore?): ${journal_path}; run restore_recover first"),
+        .Ok(false) => {},
+    }
+    let written: Result<bool, str> = try {
+        std.sys.Fs.write(journal_path, std.bytes.of_str(restore_journal_encode(j)))?
+        .Ok(true)
+    } catch { _ => .Err("cannot write restore journal ${journal_path}") }
+    match written {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(_) => {},
+    }
+    // The journal must be durable before the first rename it
+    // describes; a directory sync failure here aborts the swap
+    // while nothing has moved yet.
+    if !sync_dir(parent) {
+        remove_quiet(journal_path)
+        return .Err("cannot sync directory for restore journal: ${parent}")
+    }
+    .Ok(true)
+}
+
+// Recovery proper; the caller holds the target lock. See
+// restore_recover for the contract.
+priv fn recover_locked(target_db: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let journal_path = restore_journal_path(target_db)
+    let _r = regular_or_absent(journal_path, "restore journal")
+    match move _r {
+        .Err(e) => return .Err(e.clone()),
+        .Ok(false) => return .Ok(false),
+        .Ok(true) => {},
+    }
+    let text: str = try { std.sys.Fs.read_text(journal_path)? }
+        catch { _ => return .Err("cannot read restore journal ${journal_path}") }
+    let j = match restore_journal_decode(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("${e}; journal kept at ${journal_path}"),
+    }
+    if j.target_leaf != path_leaf(target_db) {
+        return .Err("restore journal is for ${j.target_leaf}, not ${path_leaf(target_db)}; journal kept at ${journal_path}")
+    }
+    let dir = path_parent(target_db)
+    // Every file recovery might touch must be a regular file or
+    // absent; a symlink/dir planted since the crash refuses.
+    let present = Vec.new<bool>()
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _r = regular_or_absent("${target_db}${suffix}", "target${suffix}")
+        match move _r {
+            .Err(e) => return .Err("${e}; journal kept at ${journal_path}"),
+            .Ok(v) => present.push(v),
+        }
+    }
+    let target_present = present[0]
+    let wal_now = present[1]
+    let target_sha = if target_present {
+        match file_sha256(target_db) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("${e}; journal kept at ${journal_path}"),
+        }
+    } else { "" }
+    let wal_sha = if wal_now {
+        match file_sha256("${target_db}-wal") {
+            .Ok(v) => v,
+            .Err(e) => return .Err("${e}; journal kept at ${journal_path}"),
+        }
+    } else { "" }
+    let old_db_path = join2(dir, j.old_db)
+    let committed = target_present && target_sha == j.db_sha256
+        && (if j.wal_present {
+            wal_now && wal_sha == j.wal_sha256
+        } else {
+            !wal_now
+        })
+    if committed {
+        // Commit point was reached; only cleanup was interrupted.
+        remove_quiet(old_db_path)
+        remove_quiet(join2(dir, j.old_wal))
+        remove_quiet(join2(dir, j.old_shm))
+        remove_quiet(join2(dir, j.old_journal))
+        remove_quiet(join2(dir, j.stage_db))
+        if !j.stage_wal.is_empty() { remove_quiet(join2(dir, j.stage_wal)) }
+        remove_quiet(journal_path)
+        let _ = sync_dir(dir)
+        return .Ok(true)
+    }
+    if exists(old_db_path) {
+        // The old database was moved aside and the commit point was
+        // not reached: roll the old set back. A target standing
+        // there now that is not the new database is neither old nor
+        // new -- refuse rather than overwrite it.
+        if target_present {
+            return .Err("interrupted restore of ${target_db}: target holds neither the old nor the new database; journal kept at ${journal_path}")
+        }
+        let slots = Vec.new<str>()
+        slots.push(j.old_wal)
+        slots.push(j.old_shm)
+        slots.push(j.old_journal)
+        let suffixes = Vec.new<str>()
+        suffixes.push("-wal")
+        suffixes.push("-shm")
+        suffixes.push("-journal")
+        let k: u64 = 0
+        loop {
+            if k >= 3 { break }
+            let aside = join2(dir, slots[k])
+            if exists(aside) {
+                // Whatever stands at the slot now (the installed new
+                // WAL) goes away; the old sidecar returns.
+                remove_quiet("${target_db}${suffixes[k]}")
+                let _r = rename_r(aside, "${target_db}${suffixes[k]}")
+                match move _r {
+                    .Err(e) => return .Err("${e}; journal kept at ${journal_path}"),
+                    .Ok(_) => {},
+                }
+            } else if k == 0 && !j.old_wal_present && j.wal_present
+                && wal_now && wal_sha == j.wal_sha256 {
+                // New WAL installed, there was no old WAL to restore.
+                remove_quiet("${target_db}-wal")
+            }
+            // Otherwise the sidecar was never moved (crash before
+            // its turn) or never existed: leave the slot as it is.
+            k = k + 1
+        }
+        let _r = rename_r(old_db_path, target_db)
+        match move _r {
+            .Err(e) => return .Err("${e}; journal kept at ${journal_path}"),
+            .Ok(_) => {},
+        }
+        remove_quiet(join2(dir, j.stage_db))
+        if !j.stage_wal.is_empty() { remove_quiet(join2(dir, j.stage_wal)) }
+        remove_quiet(journal_path)
+        let _ = sync_dir(dir)
+        return .Ok(true)
+    }
+    if j.old_db_present && !target_present {
+        return .Err("interrupted restore of ${target_db}: old database is neither in place nor at its rollback name; journal kept at ${journal_path}")
+    }
+    if !j.old_db_present && target_present {
+        return .Err("interrupted restore of ${target_db}: target appeared that is not the new database; journal kept at ${journal_path}")
+    }
+    // Crash before the old set moved (it is intact in place), or
+    // there was no old target and the database was never installed.
+    // The one file that may already be installed is the new WAL
+    // when there was no old database to move aside first.
+    if !j.old_db_present && !j.old_wal_present && j.wal_present
+        && wal_now && wal_sha == j.wal_sha256 {
+        remove_quiet("${target_db}-wal")
+    }
+    remove_quiet(join2(dir, j.stage_db))
+    if !j.stage_wal.is_empty() { remove_quiet(join2(dir, j.stage_wal)) }
+    remove_quiet(journal_path)
+    let _ = sync_dir(dir)
+    .Ok(true)
 }

@@ -24,7 +24,10 @@ namespace bloodstack_dbtools
 // timestamps plus transition rules stop verbatim replay of old lines,
 // but a writer who can rewrite the whole file can recompute
 // checksums and forge a consistent history, and replacing the file
-// with an older copy rewinds it. Authenticity against that writer
+// with an older copy rewinds it for a fresh opener (a live holder
+// that already saw the longer history refuses the rewound/forked
+// file on its next mutation instead of recording over it).
+// Authenticity against that writer
 // needs a keyed MAC or an external anchor, which this format does
 // not claim. Owner decision (2026-12-31): keep the checksum
 // unkeyed for now; HMAC is not introduced silently -- it waits for
@@ -352,6 +355,51 @@ priv fn release_ledger_lock(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.
 // Reload state from disk (under the lock) so a stale in-memory copy
 // can never overwrite another process's records. A ledger file that
 // vanished after having history is an error, not a fresh start.
+//
+// The reload at the start of a mutation is checked: the disk
+// history must extend the history this copy has already seen.
+// The ledger only ever grows by appending events, so a disk history
+// that is shorter than, or diverges from, the seen history means
+// the file was rewound to an older copy or forked -- adopting it
+// silently would let this holder record a different migration at a
+// version it knows was already applied. A fresh open of a rewound
+// file still cannot tell (unkeyed checksum, no external anchor);
+// a holder that saw the longer history can, and now refuses.
+priv fn Ledger.reload_checked(mut l: Ledger) -> Result<bool, str> needs { std.sys.Fs } {
+    if l.path.is_empty() || l.history.is_empty() {
+        return l.reload()
+    }
+    if !exists(l.path) {
+        return .Err("ledger file disappeared: ${l.path}")
+    }
+    let fresh = match ledger_read(l.path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    if fresh.history.len() < l.history.len() {
+        return .Err("ledger file was rewound: it holds ${fresh.history.len()} events but this copy has seen ${l.history.len()}; refusing to fork ${l.path}")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= l.history.len() { break }
+        let seen = l.history[i]
+        let disk = fresh.history[i]
+        if seen.kind != disk.kind || seen.version != disk.version
+            || seen.name != disk.name || seen.checksum != disk.checksum
+            || seen.ms != disk.ms {
+            return .Err("ledger file forked: event ${i + 1} on disk (${disk.kind} ${disk.version} ${disk.name}) differs from the history this copy has seen (${seen.kind} ${seen.version} ${seen.name}); refusing to record on ${l.path}")
+        }
+        i = i + 1
+    }
+    l.entries = fresh.entries
+    l.history = fresh.history
+    l.intent = fresh.intent
+    .Ok(true)
+}
+
+// Unchecked reload, only to resync after a failed save (the disk
+// still holds the pre-save history, which the in-memory copy has
+// already extended with the unsaved event).
 priv fn Ledger.reload(mut l: Ledger) -> Result<bool, str> needs { std.sys.Fs } {
     if l.path.is_empty() { return .Ok(true) }
     if !exists(l.path) {
@@ -445,7 +493,7 @@ pub fn Ledger.begin_apply(
 priv fn Ledger.begin_apply_locked(
     mut l: Ledger, migration: Migration, checksum: str, now_ms: u64,
 ) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
-    let _r = l.reload()
+    let _r = l.reload_checked()
     match move _r {
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
@@ -510,7 +558,7 @@ pub fn Ledger.commit_apply(
 priv fn Ledger.commit_apply_locked(
     mut l: Ledger, migration: Migration, checksum: str, now_ms: u64,
 ) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
-    let _r = l.reload()
+    let _r = l.reload_checked()
     match move _r {
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
@@ -573,7 +621,7 @@ pub fn Ledger.abort_apply(
 priv fn Ledger.abort_apply_locked(
     mut l: Ledger, version: u64, now_ms: u64,
 ) -> Result<bool, str> needs { std.sys.Fs } {
-    let _r = l.reload()
+    let _r = l.reload_checked()
     match move _r {
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
@@ -628,7 +676,7 @@ pub fn Ledger.record(
 priv fn Ledger.record_locked(
     mut l: Ledger, migration: Migration, checksum: str, now_ms: u64,
 ) -> Result<LedgerEntry, str> needs { std.sys.Fs } {
-    let _r = l.reload()
+    let _r = l.reload_checked()
     match move _r {
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},
@@ -690,7 +738,7 @@ pub fn Ledger.record_rollback(
 priv fn Ledger.record_rollback_locked(
     mut l: Ledger, version: u64, now_ms: u64,
 ) -> Result<bool, str> needs { std.sys.Fs } {
-    let _r = l.reload()
+    let _r = l.reload_checked()
     match move _r {
         .Err(e) => return .Err(e.clone()),
         .Ok(_) => {},

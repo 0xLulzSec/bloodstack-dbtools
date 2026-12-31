@@ -14,6 +14,10 @@ namespace bloodstack_dbtools
 // an unterminated quote, bracket identifier, block comment or
 // CREATE TRIGGER body -- is an error, never a silently truncated
 // schema: parse_schema/diff_schema return Result for exactly that.
+// Garbage, truncated or unsupported statements and duplicate CREATEs
+// without OR REPLACE are errors for the same reason; only dump
+// scaffolding/data statements (PRAGMA/BEGIN/COMMIT/INSERT...) are
+// skipped, and ALTER/DROP refuse rather than diff as no change.
 //
 // This is a textual diff, not a migration generator: it tells you what
 // changed between two dumps, it does not emit ALTER statements.
@@ -191,7 +195,7 @@ priv fn split_statements(dump: str) -> Result<Vec<str>, str> {
                 if case_depth > 0 {
                     case_depth = case_depth - 1
                 } else if (prev_char == 59 || prev_word == "BEGIN")
-                    && (j >= dump.len() || next_significant_is(dump, j, 59)) {
+                    && next_significant_is_semi_or_eof(dump, j) {
                     // The body's closing END stands at statement
                     // start (after the last body ';') and is followed
                     // by ';' (comments may intervene) or EOF. A bare
@@ -320,11 +324,23 @@ priv fn next_significant_is(s: str, from: u64, want: u8) -> bool {
     i < s.len() && s.byte(i) == want
 }
 
+// Closing-END test: ';' next, or nothing but whitespace/comments
+// to EOF. `CREATE TRIGGER ... END` with a trailing newline or
+// comment and no ';' is a complete final statement (sqlite
+// .schema dumps do not always terminate it); requiring ';' or
+// END exactly at EOF rejected it as unterminated.
+priv fn next_significant_is_semi_or_eof(s: str, from: u64) -> bool {
+    let i = skip_space_comments(s, from)
+    i >= s.len() || s.byte(i) == 59
+}
+
 // Whitespace-normalized statement text: comments removed, runs of
 // whitespace outside quotes collapsed to one space, quoted content
 // (including doubled-quote escapes and brackets) preserved exactly.
 priv fn normalize_sql(sql: str) -> str {
-    let out = ""
+    // Bytes accumulator: quoted content may hold multi-byte
+    // UTF-8; slicing sql[i..i+1] would split a scalar.
+    let out = std.bytes.Bytes.new()
     let i: u64 = 0
     let pending_space = false
     let quote: u8 = 0
@@ -333,12 +349,12 @@ priv fn normalize_sql(sql: str) -> str {
         if i >= sql.len() { break }
         let b = sql.byte(i)
         if quote != 0 || bracket {
-            out.push(sql[i..i + 1])
+            out.push_byte(b)
             if bracket {
                 if b == 93 { bracket = false }
             } else if b == quote {
                 if i + 1 < sql.len() && sql.byte(i + 1) == quote {
-                    out.push(sql[i + 1..i + 2])
+                    out.push_byte(sql.byte(i + 1))
                     i = i + 1
                 } else {
                     quote = 0
@@ -358,14 +374,14 @@ priv fn normalize_sql(sql: str) -> str {
             i = i + 1
             continue
         }
-        if pending_space && !out.is_empty() { out.push(" ") }
+        if pending_space && out.len() > 0 { out.push_byte(32) }
         pending_space = false
         if b == 39 || b == 34 || b == 96 { quote = b }
         if b == 91 { bracket = true }
-        out.push(sql[i..i + 1])
+        out.push_byte(b)
         i = i + 1
     }
-    let trimmed = out.trim()
+    let trimmed = (out.to_str() ?? "").trim()
     if trimmed.ends_with(";") {
         return trimmed[0..trimmed.len() - 1].trim()
     }
@@ -513,12 +529,36 @@ priv fn canonical_tokens(
         let at_def_start = def_start
         def_start = false
         if b == 39 {
-            // String literal: exact bytes, '' escape included.
+            // Single-quoted token: a string literal in expression
+            // position (exact bytes, '' escape included), but SQLite
+            // also accepts it as an identifier where an identifier
+            // is syntactically required (CREATE TABLE 't' ('x' ...),
+            // FROM 't', PRIMARY KEY ('x')) and sqlite_master stores
+            // that spelling. Fold only in those positions; in a
+            // CHECK/DEFAULT expression 'abc' stays the string even
+            // when abc is a column -- unlike the double-quote DQS
+            // fallback, single quotes never mean a column there.
             let j = quoted_end(sql, i, 39)
-            out.push(sql[i..j].clone())
+            let next = skip_space_comments(sql, j)
+            let ident_position = at_def_start
+                || (in_def_list && depth == 1 && def_stage == 1)
+                || prev_char == 46
+                || (next < sql.len() && sql.byte(next) == 46)
+                || on_pending
+                || in_ident_paren(ident_paren_depths, depth)
+                || is_ident_prev_word(prev_word)
+            if ident_position {
+                out.push(quoted_ident_token(sql[i..j]))
+            } else {
+                out.push(sql[i..j].clone())
+            }
             prev2_word = prev_word.clone()
             prev_word = ""
             prev_char = 39
+            on_pending = false
+            if in_def_list && depth == 1 && def_stage < 2 {
+                def_stage = def_stage + 1
+            }
             i = j
             continue
         }
@@ -629,8 +669,14 @@ priv fn canonical_tokens(
             i = j
             continue
         }
-        // Punctuation, one byte per token.
-        out.push(sql[i..i + 1].clone())
+        // Punctuation, one token each. A multi-byte UTF-8 scalar
+        // (identifier/literal content reaching here) is one
+        // token: slicing a single byte would split it.
+        let w: u64 = if b < 128 { 1 } else if b >= 240 { 4 }
+            else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 }
+        let end = if i + w <= sql.len() { i + w } else { sql.len() }
+        out.push(sql[i..end].clone())
+        i = end - 1
         if b == 40 {
             depth = depth + 1
             if kind == "TABLE" && !own_columns.is_empty()
@@ -688,11 +734,12 @@ priv fn in_ident_paren(depths: Vec<u64>, depth: u64) -> bool {
     false
 }
 
-// Words after which a double-quoted token can only be a name.
+// Words after which a quoted token can only be a name (OF is the
+// trigger head: AFTER UPDATE OF "col" ON t).
 priv fn is_ident_prev_word(word: str) -> bool {
     for kw in ["TABLE", "INDEX", "VIEW", "TRIGGER", "FROM", "JOIN",
         "INTO", "UPDATE", "REFERENCES", "AS", "SET", "CONSTRAINT",
-        "COLLATE", "EXISTS"] {
+        "COLLATE", "EXISTS", "OF"] {
         if word == kw { return true }
     }
     false
@@ -921,10 +968,13 @@ priv fn clean_name_part(token: str) -> str {
     if name.len() >= 2 {
         let first = name.byte(0)
         let last = name.byte(name.len() - 1)
-        if (first == 34 && last == 34) || (first == 96 && last == 96) {
+        if (first == 34 && last == 34) || (first == 96 && last == 96)
+            || (first == 39 && last == 39) {
             let inner = name[1..name.len() - 1].clone()
-            let doubled = if first == 34 { "\"\"" } else { "``" }
-            let single = if first == 34 { "\"" } else { "`" }
+            let doubled = if first == 34 { "\"\"" }
+                else if first == 96 { "``" } else { "''" }
+            let single = if first == 34 { "\"" }
+                else if first == 96 { "`" } else { "'" }
             return inner.replace(doubled, single)
         }
         if first == 91 && last == 93 {
@@ -954,7 +1004,7 @@ priv fn split_qualified(token: str) -> (str, str) {
             }
         } else if bracket {
             if b == 93 { bracket = false }
-        } else if b == 34 || b == 96 {
+        } else if b == 34 || b == 96 || b == 39 {
             quote = b
         } else if b == 91 {
             bracket = true
@@ -1031,6 +1081,7 @@ priv fn sql_tokens(sql: str) -> Vec<str> {
 // bare CHECK keyword is a constraint.
 priv fn table_columns(sql: str) -> Vec<str> {
     let out = Vec.new<str>()
+    let seen_table = false
     let open: i64 = -1
     let i: u64 = 0
     let quote: u8 = 0
@@ -1059,7 +1110,14 @@ priv fn table_columns(sql: str) -> Vec<str> {
                 if j >= sql.len() || !is_word_byte(sql.byte(j)) { break }
                 j = j + 1
             }
-            if upper(sql[i..j].clone()) == "AS" { return out }
+            let word = upper(sql[i..j].clone())
+            if word == "AS" { return out }
+            // CREATE VIRTUAL TABLE ft USING fts5(content, ...): the
+            // parenthesised list is module arguments and options,
+            // not declared columns; report none rather than
+            // inventing columns from content=/tokenize=.
+            if word == "VIRTUAL" && !seen_table { return out }
+            if word == "TABLE" { seen_table = true }
             i = j
             continue
         } else if b == 40 {
@@ -1115,7 +1173,7 @@ priv fn table_columns(sql: str) -> Vec<str> {
         if tokens.is_empty() { continue }
         let first = tokens[0]
         let quoted = first.starts_with("\"") || first.starts_with("`")
-            || first.starts_with("[")
+            || first.starts_with("[") || first.starts_with("'")
         if !quoted {
             let kw = upper(first)
             // SQLite table constraints only. KEY is not one of them
@@ -1131,15 +1189,32 @@ priv fn table_columns(sql: str) -> Vec<str> {
     out
 }
 
-priv fn parse_object(stmt: str) -> Option<SchemaObject> {
+priv struct ParsedObject {
+    obj: SchemaObject
+    replace: bool
+}
+
+// Parse one CREATE statement. Ok(None) is a sqlite_* internal.
+// Anything else that is not a whole CREATE TABLE/INDEX/VIEW/TRIGGER
+// is an error: a truncated or mistyped statement must never be
+// silently dropped, or a damaged dump diffs as a smaller schema.
+priv fn parse_object(stmt: str) -> Result<Option<ParsedObject>, str> {
     let sql = normalize_sql(stmt)
     let tokens = sql_tokens(sql)
-    if tokens.len() < 3 { return .None }
-    if upper(tokens[0]) != "CREATE" { return .None }
+    if tokens.len() < 3 {
+        return .Err("truncated CREATE statement in schema dump: ${sql}")
+    }
+    if upper(tokens[0]) != "CREATE" {
+        return .Err("unsupported statement in schema dump: ${upper(tokens[0])}")
+    }
     let i: u64 = 1
     let temp = false
+    let virtual = false
+    let replace = false
     loop {
-        if i >= tokens.len() { return .None }
+        if i >= tokens.len() {
+            return .Err("truncated CREATE statement in schema dump: ${sql}")
+        }
         let kw = upper(tokens[i])
         if kw == "TEMP" || kw == "TEMPORARY" {
             temp = true
@@ -1147,19 +1222,23 @@ priv fn parse_object(stmt: str) -> Option<SchemaObject> {
             continue
         }
         if kw == "UNIQUE" || kw == "VIRTUAL" {
+            if kw == "VIRTUAL" { virtual = true }
             i = i + 1
             continue
         }
         if kw == "OR" && i + 1 < tokens.len() && upper(tokens[i + 1]) == "REPLACE" {
+            replace = true
             i = i + 2
             continue
         }
         break
     }
-    if i + 1 >= tokens.len() { return .None }
+    if i + 1 >= tokens.len() {
+        return .Err("truncated CREATE statement in schema dump: ${sql}")
+    }
     let kind = upper(tokens[i])
     if kind != "TABLE" && kind != "INDEX" && kind != "VIEW" && kind != "TRIGGER" {
-        return .None
+        return .Err("unsupported CREATE ${kind} in schema dump (only TABLE/INDEX/VIEW/TRIGGER diff)")
     }
     i = i + 1
     if i + 2 < tokens.len()
@@ -1167,7 +1246,9 @@ priv fn parse_object(stmt: str) -> Option<SchemaObject> {
         && upper(tokens[i + 2]) == "EXISTS" {
         i = i + 3
     }
-    if i >= tokens.len() { return .None }
+    if i >= tokens.len() {
+        return .Err("truncated CREATE ${kind} in schema dump: ${sql}")
+    }
     // SQLite allows spaces around the qualifier dot: main . t,
     // main. t and main .t are one qualified name, not a table
     // literally named "main".
@@ -1182,9 +1263,30 @@ priv fn parse_object(stmt: str) -> Option<SchemaObject> {
     }
     let qualified = split_qualified(name_token)
     let name = qualified.1
-    if name.is_empty() { return .None }
+    if name.is_empty() {
+        return .Err("CREATE ${kind} without a name in schema dump: ${sql}")
+    }
     // sqlite_sequence and friends are internal bookkeeping.
-    if upper(name).starts_with("SQLITE_") { return .None }
+    if upper(name).starts_with("SQLITE_") { return .Ok(.None) }
+    // Whole-statement shape per kind: CREATE TABLE t; with no column
+    // list, a VIEW without AS, an INDEX without ON or a TRIGGER
+    // without BEGIN...END is a truncated dump, not an object.
+    let has_word = Vec.new<str>()
+    for t in tokens { has_word.push(upper(t)) }
+    if kind == "TABLE" && !virtual && !sql.contains("(")
+        && !has_word.contains("AS") {
+        return .Err("truncated CREATE TABLE ${name} in schema dump (no column list or AS SELECT)")
+    }
+    if kind == "VIEW" && !has_word.contains("AS") {
+        return .Err("truncated CREATE VIEW ${name} in schema dump (no AS SELECT)")
+    }
+    if kind == "INDEX" && !has_word.contains("ON") {
+        return .Err("truncated CREATE INDEX ${name} in schema dump (no ON table)")
+    }
+    if kind == "TRIGGER"
+        && (!has_word.contains("BEGIN") || !has_word.contains("END")) {
+        return .Err("truncated CREATE TRIGGER ${name} in schema dump (no BEGIN...END body)")
+    }
     let schema = if !qualified.0.is_empty() {
         qualified.0
     } else if temp {
@@ -1192,15 +1294,29 @@ priv fn parse_object(stmt: str) -> Option<SchemaObject> {
     } else {
         "main"
     }
-    let columns = if kind == "TABLE" { table_columns(sql) } else { Vec.new<str>() }
-    .Some(SchemaObject {
-        kind: kind, schema: schema, name: name, sql: sql, columns: columns,
-    })
+    let columns = if kind == "TABLE" && !virtual {
+        table_columns(sql)
+    } else {
+        Vec.new<str>()
+    }
+    .Ok(.Some(ParsedObject {
+        obj: SchemaObject {
+            kind: kind, schema: schema, name: name, sql: sql,
+            columns: columns,
+        },
+        replace: replace,
+    }))
 }
 
 // Parse a schema dump into its objects. Err when the dump does not
-// lex to the end (unterminated quote/comment/bracket/trigger body):
-// a truncated dump must never masquerade as a smaller schema.
+// lex to the end (unterminated quote/comment/bracket/trigger body),
+// when a statement is garbage, truncated or an unsupported CREATE,
+// or when an object is created twice without OR REPLACE: none of
+// those may masquerade as a smaller schema that diffs clean. Dump
+// scaffolding and data (PRAGMA/BEGIN/COMMIT/END/INSERT/REPLACE/
+// ANALYZE/VACUUM, as sqlite3 .dump emits) carries no schema and is
+// skipped; ALTER/DROP are schema changes this diff cannot represent,
+// so they refuse instead of being silently ignored.
 pub fn parse_schema(dump: str) -> Result<Vec<SchemaObject>, str> {
     let statements = match split_statements(dump) {
         .Ok(v) => v,
@@ -1208,15 +1324,33 @@ pub fn parse_schema(dump: str) -> Result<Vec<SchemaObject>, str> {
     }
     let out = Vec.new<SchemaObject>()
     for stmt in statements {
-        match parse_object(stmt) {
-            .Some(obj) => {
-                // A repeated object (CREATE OR REPLACE in a dump)
-                // replaces the earlier definition.
+        let tokens = sql_tokens(normalize_sql(stmt))
+        if tokens.is_empty() { continue }
+        let first = upper(tokens[0])
+        if first != "CREATE" {
+            let scaffolding = false
+            for kw in ["PRAGMA", "BEGIN", "COMMIT", "END", "INSERT",
+                "REPLACE", "ANALYZE", "VACUUM"] {
+                if first == kw { scaffolding = true }
+            }
+            if scaffolding { continue }
+            return .Err("unsupported statement in schema dump: ${first} (only CREATE TABLE/INDEX/VIEW/TRIGGER plus PRAGMA/BEGIN/COMMIT/INSERT scaffolding; ALTER/DROP are not diffed)")
+        }
+        let parsed = match parse_object(stmt) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e.clone()),
+        }
+        match parsed {
+            .Some(entry) => {
+                let obj = entry.obj
                 let replaced = false
                 let i: u64 = 0
                 loop {
                     if i >= out.len() { break }
                     if same_object(out[i], obj) {
+                        if !entry.replace {
+                            return .Err("duplicate CREATE ${obj.kind} ${obj.schema}.${obj.name} in schema dump without OR REPLACE")
+                        }
                         out[i] = obj.clone()
                         replaced = true
                         break

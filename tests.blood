@@ -82,6 +82,7 @@ priv fn ok_manifest(move r: Result<Manifest, str>) -> Manifest {
                 db_size: 0, db_sha256: "", wal_present: false, wal_size: 0,
                 wal_sha256: "", shm_present: false, shm_size: 0, shm_sha256: "",
                 journal_present: false, journal_size: 0, journal_sha256: "",
+                manifest_checksum_present: false,
             }
         }
     }
@@ -298,8 +299,10 @@ test "manifest encode decode round trip with escapes" {
         wal_present: true, wal_size: 7, wal_sha256: sha256_hex_str("w"),
         shm_present: false, shm_size: 0, shm_sha256: "",
         journal_present: false, journal_size: 0, journal_sha256: "",
+        manifest_checksum_present: true,
     }
     let back = ok_manifest(manifest_decode(m.encode()))
+    assert back.manifest_checksum_present
     assert back.source == m.source
     assert back.created_ms == 42
     assert back.wal_present
@@ -593,12 +596,15 @@ test "manifest is bound to its directory and strictly decoded" {
         // Unknown kind is refused at decode.
         std.sys.write_text(manifest_path, original.replace("kind=backup", "kind=evil"))?
         assert read_manifest(root, "b1") is .Err(_)
-        // A manifest claiming a journal (with matching file) is not
-        // trusted: verify reports it and restore refuses.
-        let claimed = original.replace("journal_present=0", "journal_present=1")
-            .replace("journal_size=0", "journal_size=1")
-            .replace("journal_sha256=\n", "journal_sha256=${sha256_hex_str("j")}\n")
-        std.sys.write_text(manifest_path, claimed)?
+        // A manifest claiming a journal (with matching file, and a
+        // valid self-checksum so the journal rail itself is what
+        // refuses) is not trusted: verify reports it and restore
+        // refuses.
+        let claimed_m = ok_manifest(manifest_decode(original))
+        claimed_m.journal_present = true
+        claimed_m.journal_size = 1
+        claimed_m.journal_sha256 = sha256_hex_str("j")
+        std.sys.write_text(manifest_path, claimed_m.encode())?
         std.sys.Fs.write("${root}/b1/db.sqlite-journal", std.bytes.of_str("j"))?
         let report = verify(root, "b1")
         assert !(match report { .Ok(v) => v.ok, .Err(_) => true })
@@ -1358,4 +1364,310 @@ test "lock sentinel non-regular refused, long leaf locks hashed stand-in" {
         assert restore(root, "s1", long_target, false) is .Ok(_)
         assert std.sys.Fs.exists(long_target)?
     }
+}
+
+// ---------- differential review round 3 regressions ----------
+
+test "manifest checksum tamper refused, legacy prune delete rail and resign" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        let _ = ok_manifest(backup_create(root, "bold", src, 100))
+        let _ = ok_manifest(backup_create(root, "bnew", src, 200))
+        let mp = "${root}/bnew/manifest.txt"
+        let original = std.sys.Fs.read_text(mp)?
+        assert original.contains("manifest_sha256=")
+        // Backdating the newest backup used to make prune evict it.
+        std.sys.write_text(mp, original.replace("created_ms=200", "created_ms=50"))?
+        assert read_manifest(root, "bnew") is .Err(_)
+        assert verify(root, "bnew") is .Err(_)
+        assert prune(root, "backup", 1, 10000) is .Err(_)
+        assert std.sys.Fs.exists("${root}/bnew/db.sqlite")?
+        assert std.sys.Fs.exists("${root}/bold/db.sqlite")?
+        std.sys.write_text(mp, original)?
+        // Rewriting a branch's parent used to let delete orphan it.
+        let root2 = tmp.join("branches")?
+        let _ = ok_manifest(snapshot_create(root2, "s1", src, 1))
+        let _ = ok_manifest(branch_create(root2, "br1", "s1", 2))
+        let bp = "${root2}/br1/manifest.txt"
+        let branch_original = std.sys.Fs.read_text(bp)?
+        std.sys.write_text(bp, branch_original.replace("parent=s1", "parent=ghost"))?
+        assert read_manifest(root2, "br1") is .Err(_)
+        assert snapshot_delete(root2, "s1") is .Err(_)
+        assert std.sys.Fs.exists("${root2}/s1/db.sqlite")?
+        // Legacy manifest (checksum line stripped): data checksums
+        // still protect verify/restore, but retention metadata is
+        // untrusted, so prune/delete refuse until explicit re-sign.
+        let cut: u64 = try { original.find("manifest_sha256=")? } catch { _ => 0 }
+        assert cut > 0
+        std.sys.write_text(mp, original[0..cut])?
+        let legacy = ok_manifest(read_manifest(root, "bnew"))
+        assert !legacy.manifest_checksum_present
+        let report = verify(root, "bnew")
+        assert (match report { .Ok(v) => v.ok, .Err(_) => false })
+        assert restore(root, "bnew", tmp.join("legacy-out.db")?, false) is .Ok(_)
+        assert prune(root, "backup", 1, 10000) is .Err(_)
+        assert snapshot_delete(root, "bnew") is .Err(_)
+        assert std.sys.Fs.exists("${root}/bold/db.sqlite")?
+        let resigned = ok_manifest(manifest_resign(root, "bnew"))
+        assert resigned.manifest_checksum_present
+        let deleted = match prune(root, "backup", 1, 10000) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<str>(),
+        }
+        assert deleted.len() == 1
+        assert deleted[0] == "bold"
+    }
+}
+
+priv fn crash_journal(
+    target: str, m: Manifest, stage_db: str, old_prefix: str,
+) -> RestoreJournal {
+    RestoreJournal {
+        target_leaf: path_leaf(target),
+        db_sha256: m.db_sha256.clone(),
+        wal_present: m.wal_present, wal_sha256: m.wal_sha256.clone(),
+        stage_db: stage_db.clone(),
+        stage_wal: ".dbtools-stage-wal-crash",
+        old_db: "${old_prefix}db", old_wal: "${old_prefix}wal",
+        old_shm: "${old_prefix}shm", old_journal: "${old_prefix}journal",
+        old_db_present: true, old_wal_present: true,
+        old_shm_present: true, old_journal_present: true,
+    }
+}
+
+test "restore crash journal recovers old set, committed cleanup, tampered journal" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let work = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let src = tmp.join("app.db")?
+        write_db(src, "new-data")?
+        std.sys.Fs.write("${src}-wal", wal_bytes("new-wal"))?
+        let m = ok_manifest(backup_create(root, "b1", src, 1))
+        let target = "${work}/app.db"
+        write_db(target, "old-data")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("old-wal"))?
+        std.sys.Fs.write("${target}-shm", std.bytes.of_str("old-shm"))?
+        std.sys.Fs.write("${target}-journal", std.bytes.of_str("old-journal"))?
+        let old_db_sha = sha_of_file(target)
+        let old_wal_sha = sha_of_file("${target}-wal")
+        // Crash mid-swap: old set moved aside, new WAL installed,
+        // target absent, staged database left behind.
+        std.sys.Fs.rename(target, "${work}/.dbtools-old-crashdb")?
+        std.sys.Fs.rename("${target}-wal", "${work}/.dbtools-old-crashwal")?
+        std.sys.Fs.rename("${target}-shm", "${work}/.dbtools-old-crashshm")?
+        std.sys.Fs.rename("${target}-journal", "${work}/.dbtools-old-crashjournal")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
+        write_db("${work}/.dbtools-stage-db-crash", "new-data")?
+        let journal = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-crash")
+        assert write_restore_journal(restore_journal_path(target), work, journal) is .Ok(_)
+        assert restore_recover(target) is .Ok(true)
+        assert sha_of_file(target) == old_db_sha
+        assert sha_of_file("${target}-wal") == old_wal_sha
+        assert std.sys.Fs.read_text("${target}-shm")? == "old-shm"
+        assert std.sys.Fs.read_text("${target}-journal")? == "old-journal"
+        assert leftover_count(work)? == 0
+        assert restore_recover(target) is .Ok(false)
+        // Crash after the commit point, during cleanup: the new set
+        // stands, rollback files are dropped, nothing rolls back.
+        write_db(target, "new-data")?
+        std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
+        std.sys.Fs.remove_tree("${target}-shm")?
+        std.sys.Fs.remove_tree("${target}-journal")?
+        write_db("${work}/.dbtools-old-donedb", "old-data")?
+        std.sys.Fs.write("${work}/.dbtools-old-donewal", wal_bytes("old-wal"))?
+        std.sys.Fs.write("${work}/.dbtools-old-doneshm", std.bytes.of_str("old-shm"))?
+        std.sys.Fs.write("${work}/.dbtools-old-donejournal", std.bytes.of_str("old-journal"))?
+        let done = crash_journal(target, m, ".dbtools-stage-db-crash", ".dbtools-old-done")
+        assert write_restore_journal(restore_journal_path(target), work, done) is .Ok(_)
+        assert restore_recover(target) is .Ok(true)
+        assert sha_of_file(target) == m.db_sha256
+        assert sha_of_file("${target}-wal") == m.wal_sha256
+        assert leftover_count(work)? == 0
+        // A tampered journal pointing recovery outside the target
+        // directory is refused and kept; the victim is untouched.
+        let victim = tmp.join("victim.txt")?
+        std.sys.write_text(victim, "victim-content")?
+        let tampered = restore_journal_encode(done)
+            .replace(".dbtools-old-donedb", "../victim.txt")
+        std.sys.write_text(restore_journal_path(target), tampered)?
+        assert restore_recover(target) is .Err(_)
+        assert std.sys.Fs.read_text(victim)? == "victim-content"
+        assert std.sys.Fs.exists(restore_journal_path(target))?
+        std.sys.Fs.remove_tree(restore_journal_path(target))?
+        // The next restore recovers a crashed swap itself instead of
+        // leaving the old set as anonymous dotfiles.
+        write_db(target, "old-data")?
+        std.sys.Fs.rename(target, "${work}/.dbtools-old-crashdb")?
+        std.sys.Fs.rename("${target}-wal", "${work}/.dbtools-old-crashwal")?
+        std.sys.Fs.write("${work}/.dbtools-old-crashshm", std.bytes.of_str("old-shm"))?
+        std.sys.Fs.write("${work}/.dbtools-old-crashjournal", std.bytes.of_str("old-journal"))?
+        std.sys.Fs.write("${target}-wal", wal_bytes("new-wal"))?
+        write_db("${work}/.dbtools-stage-db-crash", "new-data")?
+        assert write_restore_journal(restore_journal_path(target), work, journal) is .Ok(_)
+        assert restore(root, "b1", target, true) is .Ok(_)
+        assert sha_of_file(target) == m.db_sha256
+        assert leftover_count(work)? == 0
+    }
+}
+
+test "prune refuses missing root and cleans crashed capture staging" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("backups")?
+        let src = tmp.join("app.db")?
+        write_db(src, "data")?
+        assert prune(tmp.join("no-such-root")?, "", 1, 1000) is .Err(_)
+        assert prune_all(tmp.join("no-such-root")?, "", 1000) is .Err(_)
+        let _ = ok_manifest(backup_create(root, "b1", src, 1))
+        // Crashed capture staging under the exclusive root lock is
+        // removed; a regular dotfile and a symlinked dot entry are
+        // not this tool's staging and stay untouched.
+        std.sys.Fs.make_dir_all("${root}/.tmp-b2-123-456-0")?
+        write_db("${root}/.tmp-b2-123-456-0/db.sqlite", "partial")?
+        std.sys.write_text("${root}/.tmp-keep", "keep")?
+        let victim = tmp.join("victim.txt")?
+        std.sys.write_text(victim, "victim-content")?
+        std.sys.Fs.symlink(victim, "${root}/.tmp-link")?
+        assert prune_all(root, "", 1000) is .Ok(_)
+        assert !std.sys.Fs.exists("${root}/.tmp-b2-123-456-0")?
+        assert std.sys.Fs.read_text("${root}/.tmp-keep")? == "keep"
+        assert std.sys.Fs.read_text(victim)? == "victim-content"
+    }
+}
+
+test "ledger rewound or forked file refused by holder that saw longer history" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("dbtools-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("ledger.txt")?
+        let a = open_ledger(path)
+        assert a.record(mig(1, "one"), 100) is .Ok(_)
+        assert a.record(mig(2, "two"), 200) is .Ok(_)
+        let line1 = raw_ledger_line(
+            "applied\t1\tone\t${sha256_hex_str(mig(1, "one").sql)}\t100")
+        let line2 = raw_ledger_line(
+            "applied\t2\ttwo\t${sha256_hex_str(mig(2, "two").sql)}\t200")
+        // Rewind: file back to version 1. The holder saw version 2,
+        // so recording a different version 2 forks and is refused;
+        // the file and the holder's history are unchanged.
+        std.sys.write_text(path, line1)?
+        let rewound = a.record(mig(2, "two-fork"), 300)
+        assert rewound is .Err(_)
+        assert (match rewound { .Err(e) => e.contains("rewound"), .Ok(_) => false })
+        assert std.sys.Fs.read_text(path)? == line1
+        assert a.entries.len() == 2
+        assert a.entries[1].name == "two"
+        // Fork: same length, different version 2 on disk.
+        let fork2 = raw_ledger_line(
+            "applied\t2\ttwo-fork\t${sha256_hex_str(mig(2, "two-fork").sql)}\t200")
+        std.sys.write_text(path, "${line1}${fork2}")?
+        let forked = a.record(mig(3, "three"), 300)
+        assert forked is .Err(_)
+        assert (match forked { .Err(e) => e.contains("forked"), .Ok(_) => false })
+        // The honest history restored: recording proceeds.
+        std.sys.write_text(path, "${line1}${line2}")?
+        assert a.record(mig(3, "three"), 300) is .Ok(_)
+        assert a.current_version() == 3
+    }
+}
+
+test "schema diff refuses garbage duplicate and truncated statements" {
+    assert parse_schema("hello world;") is .Err(_)
+    assert parse_schema("ALTER TABLE t ADD COLUMN x INTEGER;") is .Err(_)
+    assert parse_schema("DROP TABLE t;") is .Err(_)
+    assert parse_schema("CREATE TABLE t;") is .Err(_)
+    assert parse_schema("CREATE VIEW v;") is .Err(_)
+    assert parse_schema("CREATE INDEX i;") is .Err(_)
+    assert parse_schema("CREATE TRIGGER trg AFTER INSERT ON t;") is .Err(_)
+    assert parse_schema("CREATE DOMAIN d AS TEXT;") is .Err(_)
+    // Duplicate CREATE without OR REPLACE used to silently keep the
+    // last definition and diff clean against it.
+    assert parse_schema(
+        "CREATE TABLE t (x INTEGER); CREATE TABLE t (y INTEGER);") is .Err(_)
+    assert parse_schema(
+        "CREATE OR REPLACE VIEW v AS SELECT 1 AS x; CREATE VIEW v AS SELECT 2 AS x;")
+        is .Err(_)
+    assert diff_schema("", "hello world;") is .Err(_)
+    // sqlite3 .dump scaffolding and data carry no schema.
+    let dumped = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE t (id INTEGER);\nINSERT INTO t VALUES (1);\nCOMMIT;\n"
+    assert ok_schema(parse_schema(dumped)).len() == 1
+    assert ok_diff(diff_schema(dumped, "CREATE TABLE t (id INTEGER);")).is_empty()
+}
+
+test "schema diff virtual table columns and single-quoted identifiers" {
+    let virt = ok_schema(parse_schema(
+        "CREATE VIRTUAL TABLE ft USING fts5(content, tokenize='porter');"))
+    assert virt.len() == 1
+    assert virt[0].name == "ft"
+    assert virt[0].columns.is_empty()
+    assert !ok_diff(diff_schema(
+        "CREATE VIRTUAL TABLE ft USING fts5(content);",
+        "CREATE VIRTUAL TABLE ft USING fts5(body);")).is_empty()
+    // Single-quoted identifiers are stored verbatim by sqlite_master
+    // and fold where an identifier is required.
+    assert ok_diff(diff_schema(
+        "CREATE TABLE 't' ('x' INTEGER, 'check' TEXT);",
+        "CREATE TABLE t (x INTEGER, \"check\" TEXT);")).is_empty()
+    let objects = ok_schema(parse_schema("CREATE TABLE 't' ('x' INTEGER, 'check' TEXT);"))
+    assert objects[0].name == "t"
+    assert objects[0].columns.len() == 2
+    assert objects[0].columns[1] == "check"
+    assert ok_diff(diff_schema(
+        "CREATE VIEW v AS SELECT * FROM 't';",
+        "CREATE VIEW v AS SELECT * FROM t;")).is_empty()
+    assert ok_diff(diff_schema(
+        "CREATE INDEX i ON 't' ('x');",
+        "CREATE INDEX i ON t (x);")).is_empty()
+    // In expression position single quotes stay a string, even when
+    // the name is a column of the table.
+    assert !ok_diff(diff_schema(
+        "CREATE TABLE t (abc TEXT, x TEXT CHECK (x = 'abc'));",
+        "CREATE TABLE t (abc TEXT, x TEXT CHECK (x = abc));")).is_empty()
+    assert ok_diff(diff_schema(
+        "CREATE TABLE t (x TEXT DEFAULT 'abc');",
+        "CREATE TABLE t (x TEXT DEFAULT \"abc\");")).is_empty()
+}
+
+test "schema diff complex trigger and view bodies" {
+    let before = "CREATE TABLE t (id INTEGER, col TEXT);\nCREATE TRIGGER trg AFTER UPDATE OF \"col\" ON t WHEN CASE WHEN NEW.id > 0 THEN 1 ELSE 0 END BEGIN\n INSERT INTO log VALUES (CASE WHEN NEW.col = 'a;b' THEN CASE WHEN NEW.id > 10 THEN 'big' ELSE 'small' END ELSE 'other' END);\n UPDATE t SET col = 'seen' WHERE id = NEW.id;\nEND;\nCREATE VIEW v AS WITH q AS (SELECT row_number() OVER (PARTITION BY col ORDER BY id) AS rn, col FROM t) SELECT col FROM q WHERE rn = 1;\n"
+    let objects = ok_schema(parse_schema(before))
+    assert objects.len() == 3
+    assert objects[1].kind == "TRIGGER"
+    // UPDATE OF col spelled bare, view recased: same schema.
+    let after = before.replace("UPDATE OF \"col\"", "UPDATE OF col")
+        .replace("CREATE VIEW v AS WITH", "create view v as with")
+    assert ok_diff(diff_schema(before, after)).is_empty()
+    // A change inside the nested CASE and in the view filter each
+    // report exactly their own object.
+    let body_change = ok_diff(diff_schema(before, before.replace("'big'", "'huge'")))
+    assert body_change.changed.len() == 1
+    assert body_change.changed[0].kind == "TRIGGER"
+    let view_change = ok_diff(diff_schema(before, before.replace("rn = 1", "rn = 2")))
+    assert view_change.changed.len() == 1
+    assert view_change.changed[0].kind == "VIEW"
+}
+
+test "audit utf8 escape schema trigger eof" {
+    // Multi-byte UTF-8 through escape/unescape + schema paths.
+    assert unescape(escape("café ☕\t\\日本")) == "café ☕\t\\日本"
+    let utf = "CREATE TABLE t (body TEXT DEFAULT 'café ☕ ?;');"
+    assert ok_schema(parse_schema(utf)).len() == 1
+    assert ok_diff(diff_schema(utf, utf)).is_empty()
+    // CREATE TRIGGER ... END at EOF: trailing space/newline/comment
+    // without ';' is complete, not unterminated.
+    let base = "CREATE TABLE t (id INTEGER);\nCREATE TABLE log (id INTEGER);\nCREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO log VALUES (NEW.id); END"
+    for tail in ["", " ", "\n", "  \n\n", " -- done\n", " /* done */", "\n-- done"] {
+        let objects = ok_schema(parse_schema("${base}${tail}"))
+        assert objects.len() == 3
+        assert objects[2].kind == "TRIGGER"
+    }
+    assert ok_diff(diff_schema("${base};", "${base}\n")).is_empty()
 }

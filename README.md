@@ -7,6 +7,31 @@ for schema dumps. No FFI and no dependencies — everything goes through
 the standard filesystem and crypto layers, and it works on any SQLite
 database file regardless of which driver or ORM wrote it.
 
+## Install
+
+No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+
+```blood
+Dep { name: "bloodstack_dbtools", source: .Path { path: "../bloodstack-dbtools" }, caps: [] }
+```
+
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-dbtools` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-dbtools"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-dbtools/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 ## Layout on disk
 
 A snapshot, branch or backup is one directory under a root you choose:
@@ -15,7 +40,8 @@ A snapshot, branch or backup is one directory under a root you choose:
 <root>/<name>/db.sqlite        copy of the database file
 <root>/<name>/db.sqlite-wal    WAL sidecar copy, when present at capture
 <root>/<name>/db.sqlite-shm    SHM sidecar copy, when present at capture
-<root>/<name>/manifest.txt     kind, parent, source, sizes, SHA-256 sums
+<root>/<name>/manifest.txt     kind, parent, source, sizes, SHA-256 sums,
+                               plus a manifest_sha256 self-checksum
 ```
 
 Copy-on-write is file copy: branching copies a verified snapshot's
@@ -40,10 +66,18 @@ whole.
 > target last as the commit point; any in-process failure rolls the
 > old files back, so the old target is never overwritten in place.
 > Restore holds an exclusive advisory lock on the target for the swap
-> (a `.<target>.lock` sentinel file remains beside it). A process
-> crash mid-swap can leave the target absent with the old files
-> preserved under `.dbtools-old-*` names — never a new database mixed
-> with stale sidecars.
+> (a `.<target>.lock` sentinel file remains beside it). Before moving
+> anything, restore writes a durable journal
+> (`.<target>.restore-journal`) naming the staged files, the rollback
+> names and the new checksums. A process crash mid-swap leaves that
+> journal behind: `restore_recover(target)` — also run automatically
+> by the next restore under the target lock, and available as CLI
+> `recover <target.db>` — rolls the old set back when the commit
+> point was not reached, or cleans the rollback files up when it
+> was. Run recovery before opening a database whose restore may have
+> crashed: without it, an absent target beside a new `-wal` opens as
+> an empty database. A tampered journal (rollback names escaping the
+> target directory) is refused and kept for manual recovery.
 >
 > **Sidecars:** `-wal` is captured and restored with the database.
 > `-shm` is captured for the record but never restored as data — the
@@ -61,9 +95,17 @@ whole.
 > guaranteed to succeed. Header checks validate the SQLite page-size
 > and length structure and the WAL header/frame alignment — they are
 > not `PRAGMA integrity_check`. Manifests are bound to their
-> directory (name/kind/parent/checksum fields strictly decoded), so
-> list/prune/delete can never act on a different snapshot than the
-> one they inspected.
+> directory (name/kind/parent/checksum fields strictly decoded) and
+> end with a `manifest_sha256` self-checksum over every other field,
+> so hand-editing `created_ms` to make prune evict the newest backup
+> or rewriting a branch's `parent` to orphan it is detected. The
+> checksum is unkeyed, like the ledger's, by owner decision
+> (2026-12-31): it detects edits and torn writes, not a writer who
+> recomputes it. Manifests written before the self-checksum existed
+> still verify and restore (their data checksums are intact), but
+> prune/delete refuse a root containing one until the operator
+> explicitly re-signs it with `manifest_resign` / CLI `resign`,
+> accepting its legacy metadata as-is.
 
 Names become directory names, so they are restricted to
 `[A-Za-z0-9._-]` (max 64 chars, no leading dot or dash). Sources are
@@ -99,7 +141,7 @@ error. API surface:
 | --- | --- |
 | Capture | `snapshot_create`, `backup_create`, `branch_create` (parent verified first) |
 | Inspect | `list_snapshots` (strict), `list_snapshots_detailed`, `read_manifest`, `verify` → `VerifyReport { ok, problems }` |
-| Restore | `restore(root, name, target, overwrite)` |
+| Restore | `restore(root, name, target, overwrite)`, `restore_recover(target)`, `manifest_resign(root, name)` |
 | Housekeeping | `snapshot_delete`, `prune(root, kind, keep, now_ms)`, `prune_all(root, kind, now_ms)` retention by `created_ms` |
 | Hashing | `sha256_hex`, `sha256_hex_str`, `file_sha256` (streaming), `is_sqlite_file`, `valid_name` |
 | Ledger | `Ledger.open/open_or_create/begin_apply/commit_apply/abort_apply/record/record_rollback/pending/verify_against`, `validate_migrations` |
@@ -126,7 +168,12 @@ file, so a typo'd path cannot make every migration look pending;
 `open_or_create` starts one, and `open_or_create("")` is a volatile
 in-memory ledger. Every mutation holds an exclusive cross-process
 lock on the ledger file and reloads it first, so concurrent recorders
-cannot lose each other's entries.
+cannot lose each other's entries. That reload is checked: if the
+file was rewound to an older copy or forked, a holder that already
+saw the longer/different history refuses instead of recording a
+different migration over a version it knows was applied (a fresh
+opener of a rewound file still cannot tell — see the unkeyed limit
+above).
 
 The ledger does not execute SQL (no driver, no FFI), so it cannot
 commit inside the database's own transaction. Instead, apply is
@@ -165,14 +212,25 @@ blocking on or locking through it. A ledger/target leaf longer than
 249 bytes is legal but its `.<leaf>.lock` sentinel would exceed
 NAME_MAX, so those lock a hashed stand-in
 (`.dbtools-lock-<sha256(leaf)>.lock`) beside the file; shorter
-leaves keep the exact legacy sentinel. Listing never silently skips a broken
+leaves keep the exact legacy sentinel. The lock is an OS advisory lock (`flock`): it is released when the
+holding process dies, so a sentinel file remaining after a crash is
+not a stale lock and the next operation proceeds; a live holder
+blocks waiters (there is no timeout), and deleting a sentinel while
+its holder is alive would break exclusion, so sentinels are never
+removed by this tool. A crashed capture's `.tmp-*` staging directory
+is removed by the next exclusive-lock operation (create/branch/
+delete/prune/resign), when no cooperating capture can be in flight.
+Listing never silently skips a broken
 manifest: `list_snapshots` fails naming every broken entry, and
 `list_snapshots_detailed` returns the good manifests plus the
 problems. `prune` refuses `keep=0` (deleting everything is the
-explicit `prune_all`), an unknown kind, any broken entry under the
-root, an entry dated in the future relative to `now_ms`, and deleting
-a snapshot that is still the parent of a surviving branch — all
-checked before anything is deleted.
+explicit `prune_all`), an unknown kind, a root that does not exist
+(a typo'd retention root fails loudly instead of reporting
+"pruned: (none)"), any broken entry under the root, any legacy
+manifest without the self-checksum (retention metadata untrusted
+until `manifest_resign`), an entry dated in the future relative to
+`now_ms`, and deleting a snapshot that is still the parent of a
+surviving branch — all checked before anything is deleted.
 
 ### Schema diff
 
@@ -182,7 +240,16 @@ it and `parse_schema` return `Result<_, str>`: a dump that does not
 lex to the end — unterminated quote, bracket identifier, block
 comment or `CREATE TRIGGER` body — is an error naming the side and
 byte offset, never a silently truncated schema that diffs as "no
-change". Statements
+change". Garbage, truncated (`CREATE TABLE t;`) or unsupported
+statements, `ALTER`/`DROP` (schema changes this diff cannot
+represent), and a duplicate `CREATE` without `OR REPLACE` are
+errors for the same reason; only dump scaffolding/data (`PRAGMA`,
+`BEGIN`/`COMMIT`, `INSERT`, …) is skipped. A virtual table reports
+no columns — its parenthesised list is module arguments, not
+declared columns — and single-quoted identifiers (`CREATE TABLE
+'t' ('x' …)`, as `sqlite_master` stores them) fold where an
+identifier is required, while staying exact strings in expression
+position. Statements
 split on top-level semicolons only, so string literals, quoted and
 bracket identifiers (`"my table"`, `[check]`), line/block comments,
 and `CREATE TRIGGER ... BEGIN ...; ...; END` bodies (including
@@ -218,6 +285,8 @@ blood run -- snapshot <root> <name> <source.db>
 blood run -- backup   <root> <name> <source.db>
 blood run -- branch   <root> <name> <parent-name>
 blood run -- restore  <root> <name> <target.db> [--overwrite]
+blood run -- recover  <target.db>
+blood run -- resign   <root> <name>
 blood run -- verify   <root> <name>
 blood run -- list     <root>
 blood run -- delete   <root> <name>
@@ -247,7 +316,7 @@ The CLI stamps captures with the wall clock; the library takes
 blood test
 ```
 
-41 tests against real temporary files (`std.test.TempDir`): capture
+48 tests against real temporary files (`std.test.TempDir`): capture
 with sidecars and manifest checksums, refusal of non-SQLite/missing/
 duplicate/bad-name inputs, branch independence and corrupted-parent
 refusal, backup/restore round trip with overwrite guard and stale
@@ -266,9 +335,20 @@ quote/comment/bracket/trigger refusal, DQS folding, numeric-literal
 canonicalization), lock-sentinel non-regular refusal and long-leaf
 hashed stand-in, prune keep=0/`prune_all`/
 future/parent/broken-manifest rails, and root-lock
-exclusion/sharing. CLI exit codes and cross-process contention
+exclusion/sharing. Round 3 adds manifest self-checksum tamper
+(backdated `created_ms`, rewritten branch parent) with the legacy
+prune/delete rail and re-sign path, restore crash-journal recovery
+(old set rolled back, committed set cleaned up, tampered journal
+refused, next restore auto-recovers), prune missing-root refusal
+and crashed-capture staging cleanup, ledger rewind/fork refusal by
+a holder that saw the longer history, and schema-diff
+garbage/duplicate/truncated refusal, virtual-table columns,
+single-quoted identifiers and complex trigger/view bodies. CLI exit codes and cross-process contention
 (exactly one winner for a same-name snapshot and a same-version
 ledger record) were additionally verified with the built CLI.
+
+Requires Blood toolchain 0.0.28, pinned in `workspace.blood` and CI.
+Blood is pre-alpha; APIs may change with the language.
 
 ## License
 

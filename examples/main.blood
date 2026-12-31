@@ -6,6 +6,8 @@ namespace bloodstack_dbtools
 //   bloodstack-dbtools backup   <root> <name> <source.db>
 //   bloodstack-dbtools branch   <root> <name> <parent-name>
 //   bloodstack-dbtools restore  <root> <name> <target.db> [--overwrite]
+//   bloodstack-dbtools recover  <target.db>
+//   bloodstack-dbtools resign   <root> <name>
 //   bloodstack-dbtools verify   <root> <name>
 //   bloodstack-dbtools list     <root>
 //   bloodstack-dbtools delete   <root> <name>
@@ -53,6 +55,8 @@ priv fn usage() -> str {
   backup   <root> <name> <source.db>
   branch   <root> <name> <parent-name>
   restore  <root> <name> <target.db> [--overwrite]
+  recover  <target.db>
+  resign   <root> <name>
   verify   <root> <name>
   list     <root>
   delete   <root> <name>
@@ -161,6 +165,21 @@ priv fn run(cmd: str, args: Vec<str>) -> CliResult needs { std.sys.Fs, std.sys.C
         let overwrite = args.len() == 5
         return match restore(args[1], args[2], args[3], overwrite) {
             .Ok(m) => cli_ok("restored ${m.name} -> ${args[3]} sha256=${m.db_sha256}\n"),
+            .Err(e) => cli_error(e),
+        }
+    }
+    if cmd == "recover" {
+        if args.len() != 2 { return cli_usage() }
+        return match restore_recover(args[1]) {
+            .Ok(true) => cli_ok("recovered ${args[1]}\n"),
+            .Ok(false) => cli_fail(3, "no interrupted restore for ${args[1]}\n"),
+            .Err(e) => cli_error(e),
+        }
+    }
+    if cmd == "resign" {
+        if args.len() != 3 { return cli_usage() }
+        return match manifest_resign(args[1], args[2]) {
+            .Ok(m) => cli_ok("re-signed ${m.name}\n"),
             .Err(e) => cli_error(e),
         }
     }

@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+- Audit fixes: multi-byte UTF-8 no longer panics in manifest
+  escape/unescape or schema normalize/canonicalize; a final
+  `CREATE TRIGGER ... END` followed only by whitespace/comments
+  to EOF (no `;`) parses as a complete statement.
+
+- Toolchain: Blood 0.0.28, pinned in `workspace.blood` and CI;
+  package version remains 0.1.0 in `package.blood` (no release
+  tag yet).
+- Differential-review round 3. **Breaking:** `Manifest` gains a
+  `manifest_checksum_present` field (literal constructors must set
+  it); `prune`/`prune_all` on a nonexistent root are an error instead
+  of an empty success; `prune` and `snapshot_delete` refuse a root
+  containing a legacy manifest without the new self-checksum (below)
+  until it is re-signed; `parse_schema`/`diff_schema` refuse garbage,
+  truncated (`CREATE TABLE t;`) or unsupported statements,
+  `ALTER`/`DROP`, and duplicate `CREATE`s without `OR REPLACE`
+  (dump scaffolding/data such as `PRAGMA`/`BEGIN`/`INSERT` is still
+  skipped), and a virtual table reports no invented columns.
+  Manifests now end with `manifest_sha256`, an unkeyed self-checksum
+  over every other field — backdating `created_ms` so prune evicts
+  the newest backup, or rewriting a branch's `parent` so delete
+  orphans it, is detected; legacy manifests still verify/restore,
+  and the new `manifest_resign` (CLI `resign`) upgrades one after
+  its stored files verify, as the operator's explicit acceptance of
+  its metadata. The checksum stays unkeyed by the same owner
+  decision (2026-12-31) as the ledger's; a writer who recomputes it
+  still wins. Restore now journals the swap durably before moving
+  anything (`.<target>.restore-journal`): a crash mid-swap is
+  recovered by the new `restore_recover` (CLI `recover`, also run
+  automatically by the next restore under the target lock), rolling
+  the old set back before the commit point or cleaning up after it,
+  instead of leaving an absent target beside a new WAL and anonymous
+  `.dbtools-old-*` files; a tampered journal is refused and kept.
+  A crashed capture's `.tmp-*` staging directory is removed by the
+  next exclusive-root-lock operation. Ledger mutations now refuse a
+  ledger file that was rewound or forked relative to the history
+  the holder has already seen, instead of silently recording over
+  it (a fresh opener of a rewound file still cannot tell). Schema
+  diff folds single-quoted identifiers where an identifier is
+  required (as `sqlite_master` stores them) and quoted columns in a
+  trigger's `UPDATE OF` head, while keeping single-quoted strings
+  exact in expression position.
+
 - Differential-review round 2. **Breaking:** `parse_schema` and
   `diff_schema` now return `Result<_, str>` — an unterminated quote,
   bracket identifier, block comment or `CREATE TRIGGER` body is an
