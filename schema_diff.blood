@@ -339,7 +339,7 @@ priv fn next_significant_is_semi_or_eof(s: str, from: u64) -> bool {
 // (including doubled-quote escapes and brackets) preserved exactly.
 priv fn normalize_sql(sql: str) -> str {
     // Bytes accumulator: quoted content may hold multi-byte
-    // UTF-8; slicing sql[i..i+1] would split a scalar.
+    // UTF-8; one-byte slicing would split a scalar.
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
     let pending_space = false
@@ -381,7 +381,7 @@ priv fn normalize_sql(sql: str) -> str {
         out.push_byte(b)
         i = i + 1
     }
-    let trimmed = (out.to_str() ?? "").trim()
+    let trimmed = (try { out.to_str()? } catch { std.Malformed{..} => "" }).trim()
     if trimmed.ends_with(";") {
         return trimmed[0..trimmed.len() - 1].trim()
     }
@@ -849,7 +849,9 @@ priv fn canonical_number(sql: str, i: u64, neg: bool) -> (str, u64) {
     }
     // Exact decimal real: value = digits * 10^scale.
     let digits = strip_leading_zeros("${int_part}${frac_part}")
-    if digits.is_empty() { return ("0.0", j) }
+    // Signed zero is a distinct real in SQLite (1/-0.0 = -Inf,
+    // 1/0.0 = +Inf): -0.0 must not canonicalize to 0.0.
+    if digits.is_empty() { return (if neg { "-0.0" } else { "0.0" }, j) }
     let scale = exponent - frac_part.len().to_i64()
     let trimmed = strip_trailing_zeros(digits)
     let scale = scale + (digits.len() - trimmed.len()).to_i64()
