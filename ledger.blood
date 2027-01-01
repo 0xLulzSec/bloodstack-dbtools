@@ -115,6 +115,13 @@ priv fn event_line(e: LedgerEvent) -> str {
 // Replay the event log into applied entries + pending intent,
 // validating every field and transition. Any inconsistency is
 // corruption and fails the whole open.
+// Deserialization bounds, fail-closed: no writer emits a ledger
+// anywhere near these (a line is kind/version/name/checksum/ms, the
+// name is capped at check_migration), so past them the file is not
+// a ledger this tool wrote and replay refuses before allocating
+// per-event state for it. The read side enforces the same text cap
+// while reading (read_text_capped), so the bound holds in memory,
+// not just at parse.
 priv fn ledger_parse(text: str) -> Result<Ledger, str> {
     if text.len() > LEDGER_MAX_BYTES {
         return .Err("ledger too large: ${text.len()} bytes exceeds ${LEDGER_MAX_BYTES}-byte cap, refusing to replay")
@@ -206,7 +213,12 @@ priv fn Ledger.apply_event(mut l: Ledger, move event: LedgerEvent) -> Result<boo
         if l.is_applied(event.version) {
             return .Err("migration ${event.version} started after being applied")
         }
-        if !l.entries.is_empty() && event.version != top + 1 {
+        // Expected is top + 1 even when nothing is applied (top 0):
+        // a history starting above version 1 has a head gap -- the
+        // deleted-head-lines case, whose remaining per-line
+        // checksums still verify -- not an adoption baseline.
+        // pending() already requires the shipped set from version 1.
+        if event.version != top + 1 {
             return .Err("migration ${event.version} started out of order (expected ${top + 1})")
         }
         for e in l.entries {
@@ -231,7 +243,7 @@ priv fn Ledger.apply_event(mut l: Ledger, move event: LedgerEvent) -> Result<boo
                 if l.is_applied(event.version) {
                     return .Err("duplicate version ${event.version} in ledger")
                 }
-                if !l.entries.is_empty() && event.version != top + 1 {
+                if event.version != top + 1 {
                     return .Err("migration ${event.version} applied out of order (expected ${top + 1})")
                 }
                 for e in l.entries {
@@ -318,9 +330,16 @@ priv fn ledger_read(path: str) -> Result<Ledger, str> needs { std.sys.Fs } {
         .Ok(false) => return .Err("ledger does not exist: ${path}"),
         .Ok(true) => {},
     }
-    let text = match read_text_capped_nofollow(path, LEDGER_MAX_BYTES, "ledger") {
+    let text = match read_text_capped(path, LEDGER_MAX_BYTES, "ledger") {
         .Ok(v) => v,
         .Err(e) => return .Err(e.clone()),
+    }
+    // No writer emits a zero-byte ledger (the first save already
+    // holds an event), so an existing empty file is a truncation
+    // to zero or a stray touch, not a fresh ledger: refuse it
+    // rather than make every migration look pending again.
+    if text.is_empty() {
+        return .Err("ledger file is empty (truncated?): ${path}; delete it explicitly to start a new ledger")
     }
     match ledger_parse(text) {
         .Ok(ledger) => {
@@ -558,6 +577,9 @@ priv fn check_migration(migration: Migration) -> Result<str, str> {
     if migration.name.is_empty() { return .Err("migration name must not be empty") }
     if migration.name.len() > LEDGER_MAX_NAME {
         return .Err("migration name exceeds ${LEDGER_MAX_NAME}-byte cap")
+    }
+    if migration.sql.len() > 16777216 {
+        return .Err("migration ${migration.version} sql is ${migration.sql.len()} bytes, over the 16777216-byte limit, refusing")
     }
     .Ok(sha256_hex_str(migration.sql))
 }
@@ -892,6 +914,9 @@ pub fn validate_migrations(all: Vec<Migration>) -> Result<bool, str> {
         if m.name.is_empty() { return .Err("migration ${m.version} name must not be empty") }
         if m.name.len() > LEDGER_MAX_NAME {
             return .Err("migration ${m.version} name exceeds ${LEDGER_MAX_NAME}-byte cap")
+        }
+        if m.sql.len() > 16777216 {
+            return .Err("migration ${m.version} sql is ${m.sql.len()} bytes, over the 16777216-byte limit, refusing")
         }
         if i > 0 {
             let prev = all[i - 1]

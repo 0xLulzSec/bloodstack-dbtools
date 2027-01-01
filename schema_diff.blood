@@ -1320,6 +1320,12 @@ priv fn parse_object(stmt: str) -> Result<Option<ParsedObject>, str> {
 // skipped; ALTER/DROP are schema changes this diff cannot represent,
 // so they refuse instead of being silently ignored.
 pub fn parse_schema(dump: str) -> Result<Vec<SchemaObject>, str> {
+    // Deserialization bound, as for manifest/ledger: tokenizing and
+    // canonicalizing are superlinear in places, so an unbounded
+    // planted dump must refuse before that work starts.
+    if dump.len() > 16777216 {
+        return .Err("schema dump is ${dump.len()} bytes, over the 16777216-byte limit, refusing")
+    }
     let statements = match split_statements(dump) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),

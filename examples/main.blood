@@ -73,6 +73,28 @@ priv fn cli_usage() -> CliResult {
     cli_fail(2, usage())
 }
 
+// Bounded CLI text read: schema dumps and migration SQL are capped
+// at 16 MiB (the library caps), checked by stat before the file is
+// loaded whole and again on the loaded text in case it grew.
+priv fn read_capped_cli(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let st = match try { std.sys.Fs.stat(path)? }
+        catch { _ => return .Err("cannot read ${path}") } {
+        v => v,
+    }
+    if st.kind != .File {
+        return .Err("not a regular file, refusing: ${path}")
+    }
+    if st.len > 16777216 {
+        return .Err("${path} is ${st.len} bytes, over the 16777216-byte limit, refusing")
+    }
+    let text: str = try { std.sys.Fs.read_text(path)? }
+        catch { _ => return .Err("cannot read ${path}") }
+    if text.len() > 16777216 {
+        return .Err("${path} grew past the 16777216-byte limit while reading, refusing")
+    }
+    .Ok(text)
+}
+
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
     let ns = std.sys.Clock.wall().ns
     if ns <= 0 { return 0 }
@@ -259,8 +281,14 @@ priv fn run(cmd: str, args: Vec<str>) -> CliResult needs { std.sys.Fs, std.sys.C
     }
     if cmd == "diff" {
         if args.len() != 3 { return cli_usage() }
-        let before: str = try { std.sys.Fs.read_text(args[1])? } catch { _ => return cli_error("cannot read ${args[1]}") }
-        let after: str = try { std.sys.Fs.read_text(args[2])? } catch { _ => return cli_error("cannot read ${args[2]}") }
+        let before = match read_capped_cli(args[1]) {
+            .Ok(v) => v,
+            .Err(e) => return cli_error(e),
+        }
+        let after = match read_capped_cli(args[2]) {
+            .Ok(v) => v,
+            .Err(e) => return cli_error(e),
+        }
         let diff = match diff_schema(before, after) {
             .Ok(v) => v,
             .Err(e) => return cli_error(e),
@@ -308,7 +336,10 @@ priv fn run_ledger(args: Vec<str>) -> CliResult needs { std.sys.Fs, std.sys.Cloc
     if action == "record" || action == "begin" || action == "commit" {
         if args.len() != 6 { return cli_usage() }
         let version: u64 = try { std.num.parse_u64(args[3])? } catch { _ => return cli_usage() }
-        let sql: str = try { std.sys.Fs.read_text(args[5])? } catch { _ => return cli_error("cannot read ${args[5]}") }
+        let sql = match read_capped_cli(args[5]) {
+            .Ok(v) => v,
+            .Err(e) => return cli_error(e),
+        }
         let migration = Migration { version: version, name: args[4].clone(), sql: sql }
         let result = if action == "record" {
             ledger.record(migration, now_ms())
