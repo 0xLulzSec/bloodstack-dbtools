@@ -103,7 +103,7 @@ rm -rf "$TMP/ws/bloodstack-dbtools/.git"
 cat > "$TMP/ws/workspace.blood" <<'EOF'
 Workspace {
     members: ["app", "bloodstack-dbtools"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 EOF
 cat > "$TMP/ws/app/package.blood" <<'EOF'
