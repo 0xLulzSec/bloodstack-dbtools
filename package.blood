@@ -1,7 +1,7 @@
 /// SQLite snapshot/branch/backup tooling in pure Blood: file-copy branches with manifests, SHA-256 verified backup/restore, migration ledger, schema diff.
 Package {
     name: "bloodstack_dbtools"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: []
     test_caps: [.Env, .Fs]
     deps: []
